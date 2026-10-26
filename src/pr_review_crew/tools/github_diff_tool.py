@@ -1,12 +1,17 @@
 """
-GitHub Diff & Comment Tools for PR Review Crew
-Uses PyGithub to fetch PR diffs, changed files metadata, and post structured review comments.
+GitHub Diff & Comment Tools for PR Review Crew.
+Uses the PyGithub REST SDK with strict 15s timeouts to fetch diffs and post review comments.
+Security Note: Strictly operates via HTTPS APIs; never invokes raw subprocess commands or shell=True.
 """
 
 import os
+import re
 from typing import Type, Optional
 from pydantic import BaseModel, Field
 from crewai.tools import BaseTool
+
+# Strict pattern for repository identifiers to prevent SSRF and path traversal
+REPO_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
 
 
 class GitHubPRDiffInput(BaseModel):
@@ -23,6 +28,9 @@ class GitHubPRDiffTool(BaseTool):
     args_schema: Type[BaseModel] = GitHubPRDiffInput
 
     def _run(self, repo_name: str, pr_number: int) -> str:
+        if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+            return f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
+
         github_token = os.getenv("GITHUB_TOKEN")
         if not github_token:
             return (
@@ -33,7 +41,7 @@ class GitHubPRDiffTool(BaseTool):
         try:
             from github import Github, Auth
             auth = Auth.Token(github_token)
-            g = Github(auth=auth)
+            g = Github(auth=auth, timeout=15)
             repo = g.get_repo(repo_name)
             pull = repo.get_pull(pr_number)
 
@@ -81,6 +89,9 @@ class PostGitHubCommentTool(BaseTool):
     args_schema: Type[BaseModel] = PostGitHubCommentInput
 
     def _run(self, repo_name: str, pr_number: int, comment_body: str) -> str:
+        if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+            return f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
+
         github_token = os.getenv("GITHUB_TOKEN")
         if not github_token:
             return "Error: GITHUB_TOKEN environment variable is not set."
@@ -88,7 +99,7 @@ class PostGitHubCommentTool(BaseTool):
         try:
             from github import Github, Auth
             auth = Auth.Token(github_token)
-            g = Github(auth=auth)
+            g = Github(auth=auth, timeout=15)
             repo = g.get_repo(repo_name)
             pull = repo.get_pull(pr_number)
             comment = pull.create_issue_comment(comment_body)

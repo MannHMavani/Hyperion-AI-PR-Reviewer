@@ -1,0 +1,299 @@
+"""
+Unit tests for the FastAPI GitHub Webhook Server.
+Tests HMAC-SHA256 signature verification, event routing, cooldown deduplication, and background task dispatch.
+"""
+
+import os
+import sys
+import json
+import hmac
+import hashlib
+import pytest
+from fastapi.testclient import TestClient
+
+# Add project root to sys.path
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from src.pr_review_crew.webhook_server import app, _pr_cooldown_cache
+
+TEST_SECRET = "test_webhook_secret_key_12345"
+
+client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def setup_environment(monkeypatch):
+    """Ensure consistent test environment."""
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.WEBHOOK_SECRET", TEST_SECRET)
+    _pr_cooldown_cache.clear()
+
+
+def generate_signature(payload_bytes: bytes, secret: str = TEST_SECRET) -> str:
+    """Helper to generate valid X-Hub-Signature-256 header value."""
+    digest = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def test_root_endpoint():
+    """Verify root endpoint returns basic service metadata."""
+    response = client.get("/")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["service"] == "PR Review Crew Webhook Service"
+    assert data["status"] == "online"
+
+
+def test_health_check_endpoint():
+    """Verify health endpoint reports configuration readiness."""
+    response = client.get("/health")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["webhook_secret_set"] is True
+    assert "cooldown_seconds" in data
+
+
+def test_webhook_missing_signature():
+    """Webhook must reject requests without signature header."""
+    payload = {"zen": "Keep it logically awesome."}
+    response = client.post(
+        "/webhook",
+        json=payload,
+        headers={"X-GitHub-Event": "ping"},
+    )
+    assert response.status_code == 401
+    assert "Invalid or missing" in response.json()["detail"]
+
+
+def test_webhook_invalid_signature():
+    """Webhook must reject requests with invalid signature header."""
+    payload = {"zen": "Keep it logically awesome."}
+    response = client.post(
+        "/webhook",
+        json=payload,
+        headers={
+            "X-GitHub-Event": "ping",
+            "X-Hub-Signature-256": "sha256=invalidhexcode1234567890",
+        },
+    )
+    assert response.status_code == 401
+
+
+def test_webhook_ping_event():
+    """GitHub 'ping' event should be acknowledged with 200 OK."""
+    payload = {"zen": "Keep it logically awesome.", "hook_id": 999}
+    body = json.dumps(payload).encode("utf-8")
+    sig = generate_signature(body)
+
+    response = client.post(
+        "/webhook",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "ping",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 200
+    assert "Pong" in response.json()["message"]
+
+
+def test_webhook_ignored_event():
+    """Non-PR events (e.g. 'issues', 'push') should be safely ignored."""
+    payload = {"action": "created", "issue": {"number": 1}}
+    body = json.dumps(payload).encode("utf-8")
+    sig = generate_signature(body)
+
+    response = client.post(
+        "/webhook",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "issues",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "ignored"
+
+
+def test_webhook_ignored_pr_action():
+    """Pull request actions other than opened/synchronize/reopened should be ignored."""
+    payload = {
+        "action": "closed",
+        "repository": {"full_name": "mannmavani1/ai-pr-reviewer"},
+        "pull_request": {"number": 12, "title": "Close test"},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    sig = generate_signature(body)
+
+    response = client.post(
+        "/webhook",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "ignored"
+
+
+def test_webhook_bot_event_skipped():
+    """PR events triggered by bots should be ignored to prevent feedback loops."""
+    payload = {
+        "action": "opened",
+        "repository": {"full_name": "mannmavani1/ai-pr-reviewer"},
+        "pull_request": {"number": 15, "title": "Dependabot bump"},
+        "sender": {"login": "dependabot[bot]"},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    sig = generate_signature(body)
+
+    response = client.post(
+        "/webhook",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "ignored"
+
+
+def test_webhook_valid_pr_opened_dispatches_task(monkeypatch):
+    """Valid opened PR event returns 202 Accepted and queues background task."""
+    called_jobs = []
+
+    def mock_job(repo, pr_num, title):
+        called_jobs.append((repo, pr_num, title))
+
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_pr_review_job", mock_job)
+
+    payload = {
+        "action": "opened",
+        "repository": {"full_name": "mannmavani1/ai-pr-reviewer"},
+        "pull_request": {"number": 1, "title": "Add feature X"},
+        "sender": {"login": "mannmavani1"},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    sig = generate_signature(body)
+
+    response = client.post(
+        "/webhook",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 202
+    data = response.json()
+    assert data["status"] == "accepted"
+    assert data["pr_number"] == 1
+    assert data["repository"] == "mannmavani1/ai-pr-reviewer"
+    assert len(called_jobs) == 1
+    assert called_jobs[0] == ("mannmavani1/ai-pr-reviewer", 1, "Add feature X")
+
+
+def test_webhook_cooldown_deduplication(monkeypatch):
+    """Rapid duplicate pushes to the same PR are deduplicated by cooldown."""
+    called_jobs = []
+
+    def mock_job(repo, pr_num, title):
+        called_jobs.append((repo, pr_num, title))
+
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_pr_review_job", mock_job)
+
+    payload = {
+        "action": "synchronize",
+        "repository": {"full_name": "mannmavani1/ai-pr-reviewer"},
+        "pull_request": {"number": 2, "title": "Update commit"},
+        "sender": {"login": "mannmavani1"},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    sig = generate_signature(body)
+
+    headers = {
+        "Content-Type": "application/json",
+        "X-GitHub-Event": "pull_request",
+        "X-Hub-Signature-256": sig,
+    }
+
+    # First attempt: Accepted (202)
+    res1 = client.post("/webhook", content=body, headers=headers)
+    assert res1.status_code == 202
+    assert res1.json()["status"] == "accepted"
+    assert len(called_jobs) == 1
+
+    # Second immediate attempt: Skipped due to cooldown (200)
+    res2 = client.post("/webhook", content=body, headers=headers)
+    assert res2.status_code == 200
+    assert res2.json()["status"] == "skipped"
+    assert "Cooldown active" in res2.json()["reason"]
+    # Background job should still only have run once
+    assert len(called_jobs) == 1
+
+
+def test_webhook_oversized_payload_rejected():
+    """Payloads exceeding MAX_BODY_SIZE (1 MiB) must be rejected with 413."""
+    oversized_body = b"A" * (1024 * 1024 + 10)  # > 1 MiB
+    sig = generate_signature(oversized_body)
+
+    response = client.post(
+        "/webhook",
+        content=oversized_body,
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": str(len(oversized_body)),
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 413
+    assert "exceeds 1 MiB limit" in response.json()["detail"]
+
+
+def test_bounded_ttl_cache_eviction():
+    """Verify BoundedTTLCache respects maxsize and evicts entries without memory leaks."""
+    from src.pr_review_crew.webhook_server import BoundedTTLCache
+    cache = BoundedTTLCache(maxsize=3, ttl=10)
+    cache.set("pr#1")
+    cache.set("pr#2")
+    cache.set("pr#3")
+    assert len(cache) == 3
+
+    # Adding a 4th entry must evict the oldest entry ("pr#1")
+    cache.set("pr#4")
+    assert len(cache) == 3
+    assert cache.get("pr#1") == 0.0
+    assert cache.get("pr#4") > 0.0
+
+
+def test_webhook_invalid_repo_name_rejected():
+    """Malformed or SSRF-probing repository names must be rejected with 400 Bad Request."""
+    invalid_payload = {
+        "action": "opened",
+        "repository": {"full_name": "http://169.254.169.254/evil"},
+        "pull_request": {"number": 1, "title": "SSRF test"},
+    }
+    body = json.dumps(invalid_payload).encode("utf-8")
+    sig = generate_signature(body)
+
+    response = client.post(
+        "/webhook",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 400
+    assert "Invalid repository identifier" in response.json()["detail"]
+
+
