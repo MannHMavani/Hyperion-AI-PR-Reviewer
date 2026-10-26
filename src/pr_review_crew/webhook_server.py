@@ -12,6 +12,7 @@ import hashlib
 import logging
 from pathlib import Path
 from typing import Dict, Any, Optional
+from functools import lru_cache
 
 # Ensure project root is in sys.path regardless of working directory
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -58,8 +59,18 @@ MAX_CONCURRENT_REVIEWS = int(os.getenv("MAX_CONCURRENT_REVIEWS", "3"))  # Bounde
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 
-# Concurrency semaphore and dedicated bounded thread pool to prevent thread exhaustion
-_review_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REVIEWS)
+# Concurrency controls:
+# 1. Global asyncio.Semaphore(3) to limit concurrent CrewAI executions
+_global_review_semaphore = asyncio.Semaphore(3)
+_review_semaphore = _global_review_semaphore  # backward-compatible alias
+
+
+@lru_cache(maxsize=1024)
+def get_pr_lock(pr_key: str) -> asyncio.Lock:
+    """Retrieves or creates a dedicated bounded asyncio.Lock for the specified PR identifier."""
+    return asyncio.Lock()
+
+
 _review_executor = ThreadPoolExecutor(
     max_workers=MAX_CONCURRENT_REVIEWS,
     thread_name_prefix="pr_review_worker",
@@ -134,12 +145,14 @@ _pr_cooldown_cache = BoundedTTLCache(maxsize=1000, ttl=COOLDOWN_SECONDS)
 
 
 
-def verify_signature(payload_body: bytes, signature_header: Optional[str], secret: str) -> bool:
+def verify_signature(payload_body: bytes, signature_header: Optional[str], secret: Optional[str] = None) -> bool:
     """
     Verifies that the incoming GitHub webhook payload signature matches HMAC-SHA256.
-    Uses constant-time comparison to prevent timing attack vulnerabilities.
+    Uses constant-time comparison (hmac.compare_digest) and the GITHUB_WEBHOOK_SECRET
+    environment variable to prevent timing attacks.
     """
-    if not secret:
+    webhook_secret = secret if secret is not None else os.getenv("GITHUB_WEBHOOK_SECRET", "")
+    if not webhook_secret:
         logger.error("GITHUB_WEBHOOK_SECRET is not configured on the server.")
         return False
 
@@ -152,7 +165,7 @@ def verify_signature(payload_body: bytes, signature_header: Optional[str], secre
         return False
 
     computed_hash = hmac.new(
-        key=secret.encode("utf-8"),
+        key=webhook_secret.encode("utf-8"),
         msg=payload_body,
         digestmod=hashlib.sha256,
     ).hexdigest()
@@ -161,15 +174,32 @@ def verify_signature(payload_body: bytes, signature_header: Optional[str], secre
     return hmac.compare_digest(expected_signature, signature_header)
 
 
+async def run_crew_kickoff_in_executor(crew_instance: Any, inputs: dict) -> Any:
+    """
+    Wraps all CrewAI kickoff calls in a ThreadPoolExecutor using loop.run_in_executor
+    to prevent event-loop blocking.
+    """
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_review_executor, crew_instance.kickoff, inputs)
+
+
 def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None:
     """
     Background worker task:
-    1. Fetches PR unified diff via PyGithub.
-    2. Runs the multi-agent PRReviewCrew pipeline.
-    3. Formats Pydantic review output into GitHub Markdown.
-    4. Posts review comments directly to the GitHub PR.
+    1. Posts an initial 'review in progress' comment to the PR.
+    2. Fetches PR unified diff via PyGithub.
+    3. Runs the multi-agent PRReviewCrew pipeline.
+    4. Formats Pydantic review output into GitHub Markdown.
+    5. Edits the initial comment in-place with the comprehensive review.
     """
     logger.info(f"▶️ Starting automated review job for {repo_name} PR #{pr_number}: '{pr_title}'")
+    comment_tool = PostGitHubCommentTool()
+    comment_id = comment_tool.post_initial_review_comment(repo_name, pr_number)
+    if comment_id and isinstance(comment_id, int):
+        logger.info(f"Posted initial in-progress comment (ID: {comment_id}) on {repo_name} PR #{pr_number}")
+    else:
+        logger.warning(f"Could not post initial in-progress comment on {repo_name} PR #{pr_number} (comment_id={comment_id})")
+
     try:
         # Step 1: Fetch PR unified diff
         diff_tool = GitHubPRDiffTool()
@@ -177,6 +207,10 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
 
         if not diff_content or diff_content.startswith("Error"):
             logger.error(f"Failed to fetch diff for {repo_name} PR #{pr_number}: {diff_content}")
+            if comment_id and isinstance(comment_id, int):
+                comment_tool.update_review_comment(
+                    repo_name, pr_number, comment_id, f"## ⚡ Hyperion · AI Code Review\n\n❌ **Analysis aborted:** {diff_content}"
+                )
             return
 
         logger.info(f"Successfully retrieved diff for {repo_name} PR #{pr_number} ({len(diff_content)} bytes)")
@@ -194,18 +228,48 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
         else:
             review_markdown = str(crew_result)
 
-        # Step 4: Post formatted comment to GitHub PR
-        comment_tool = PostGitHubCommentTool()
-        post_response = comment_tool._run(
-            repo_name=repo_name,
-            pr_number=pr_number,
-            comment_body=review_markdown,
-        )
-
-        logger.info(f"✅ Successfully posted review comment for {repo_name} PR #{pr_number}. Response: {post_response}")
+        # Step 4: Edit initial comment in-place with final review (or post new if none existed)
+        if comment_id and isinstance(comment_id, int):
+            post_response = comment_tool.update_review_comment(
+                repo_name=repo_name,
+                pr_number=pr_number,
+                comment_id=comment_id,
+                review_body=review_markdown,
+            )
+            if "Error" in post_response:
+                logger.error(f"Failed to update comment {comment_id}: {post_response}. Falling back to posting new comment...")
+                post_response = comment_tool._run(
+                    repo_name=repo_name,
+                    pr_number=pr_number,
+                    comment_body=review_markdown,
+                )
+                logger.info(f"Fallback comment post response: {post_response}")
+            else:
+                logger.info(f"✅ Successfully updated review comment {comment_id} on {repo_name} PR #{pr_number}.")
+        else:
+            post_response = comment_tool._run(
+                repo_name=repo_name,
+                pr_number=pr_number,
+                comment_body=review_markdown,
+            )
+            if "Error" in post_response:
+                logger.error(f"Failed to post review comment for {repo_name} PR #{pr_number}: {post_response}")
+            else:
+                logger.info(f"✅ Successfully posted new review comment for {repo_name} PR #{pr_number}. Response: {post_response}")
 
     except Exception as exc:
         logger.exception(f"❌ Error during PR review execution for {repo_name} PR #{pr_number}: {exc}")
+        if comment_id and isinstance(comment_id, int):
+            try:
+                failure_body = (
+                    f"## ⚡ Hyperion · AI Code Review\n\n"
+                    f"⚠️ *An error occurred while analyzing this pull request.*\n\n"
+                    f"**Details:** Internal review pipeline failure. Please check logs."
+                )
+                comment_tool.update_review_comment(repo_name, pr_number, comment_id, failure_body)
+            except Exception:
+                pass
+
 
 
 @app.get("/", summary="Root Health Status")
@@ -264,8 +328,9 @@ async def github_webhook(
             detail="Payload size exceeds 1 MiB limit.",
         )
 
-    # 1. Signature Verification
-    if not verify_signature(raw_body, x_hub_signature_256, WEBHOOK_SECRET):
+    # 1. Signature Verification using hmac.compare_digest and GITHUB_WEBHOOK_SECRET
+    current_secret = os.getenv("GITHUB_WEBHOOK_SECRET") or WEBHOOK_SECRET
+    if not verify_signature(raw_body, x_hub_signature_256, current_secret):
         logger.warning("Webhook rejected: Unauthorized signature.")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -357,13 +422,17 @@ async def github_webhook(
 
     # 8. Queue async review task in dedicated bounded ThreadPoolExecutor (<100ms response)
     async def async_review_dispatcher(repo: str, pr: int, title: str) -> None:
-        """Executes synchronous crew pipeline in dedicated bounded thread pool to prevent thread exhaustion."""
-        loop = asyncio.get_running_loop()
-        async with _review_semaphore:
-            try:
-                await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
-            except Exception as exc:
-                logger.exception(f"Background review failed for {repo} PR #{pr}: {exc}")
+        """Executes review pipeline: serialized per PR using dictionary-based Lock and bounded by Semaphore(3)."""
+        pr_key = f"{repo}#{pr}"
+        pr_lock = get_pr_lock(pr_key)
+
+        async with pr_lock:
+            async with _global_review_semaphore:
+                loop = asyncio.get_running_loop()
+                try:
+                    await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
+                except Exception as exc:
+                    logger.exception(f"Background review failed for {repo} PR #{pr}: {exc}")
 
     background_tasks.add_task(async_review_dispatcher, repo_name, pr_number, pr_title)
     logger.info(f"Queued background review job for {repo_name} PR #{pr_number}")

@@ -4,6 +4,10 @@ Wires agents and tasks with benchmark-validated LLMs (gemini-3.1-flash-lite and 
 """
 
 import os
+import ipaddress
+import socket
+from urllib.parse import urlparse
+import httpx
 from dotenv import load_dotenv
 from crewai import Agent, Crew, Process, Task, LLM
 from crewai.project import CrewBase, agent, crew, task
@@ -13,6 +17,136 @@ from src.pr_review_crew.tools.local_git_tool import LocalGitDiffTool
 
 load_dotenv()
 
+ALLOWED_GIT_DOMAINS = {"github.com", "gitlab.com"}
+
+
+def is_safe_repository_url(url: str) -> bool:
+    """
+    Validates repository URLs using urllib.parse.urlparse and DNS resolution
+    to ensure requests only target approved domains (github.com, gitlab.com)
+    and strictly block SSRF, loopback addresses, and private cloud metadata endpoints.
+    """
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url.strip())
+        if parsed.scheme.lower() not in ("https", "git"):
+            return False
+        hostname = (parsed.hostname or "").lower()
+        if not hostname:
+            return False
+        if not any(hostname == domain or hostname.endswith(f".{domain}") for domain in ALLOWED_GIT_DOMAINS):
+            return False
+        ip = socket.gethostbyname(hostname)
+        ip_obj = ipaddress.ip_address(ip)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+import typing
+import httpcore
+from httpcore._backends.sync import SyncBackend, SyncStream
+from httpcore._backends.anyio import AnyIOBackend, AnyIOStream
+import anyio
+
+
+class PinningSyncBackend(SyncBackend):
+    """Sync network backend that forces connection to the pre-resolved, validated IP."""
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: typing.Iterable = None,
+    ) -> httpcore.NetworkStream:
+        try:
+            addr_info = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            resolved_ip = addr_info[0][4][0]
+            ip_obj = ipaddress.ip_address(resolved_ip)
+        except Exception as exc:
+            raise httpcore.ConnectError(f"DNS resolution failed for '{host}': {exc}")
+
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+        ):
+            raise httpcore.ConnectError(
+                f"SSRF blocked: Hostname '{host}' resolved to forbidden IP '{resolved_ip}'"
+            )
+
+        address = (resolved_ip, port)
+        source_address = None if local_address is None else (local_address, 0)
+        sock = socket.create_connection(address, timeout, source_address=source_address)
+        if socket_options:
+            for option in socket_options:
+                sock.setsockopt(*option)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return SyncStream(sock)
+
+
+class AsyncPinningBackend(AnyIOBackend):
+    """Async network backend that forces connection to the pre-resolved, validated IP."""
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: typing.Iterable = None,
+    ) -> httpcore.AsyncNetworkStream:
+        try:
+            addr_info = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            resolved_ip = addr_info[0][4][0]
+            ip_obj = ipaddress.ip_address(resolved_ip)
+        except Exception as exc:
+            raise httpcore.ConnectError(f"DNS resolution failed for '{host}': {exc}")
+
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_multicast
+        ):
+            raise httpcore.ConnectError(
+                f"SSRF blocked: Hostname '{host}' resolved to forbidden IP '{resolved_ip}'"
+            )
+
+        stream = await anyio.connect_tcp(resolved_ip, port, local_address=local_address)
+        return AnyIOStream(stream)
+
+
+class PinningTransport(httpx.HTTPTransport):
+    """
+    SSRF-hardened HTTPTransport that enforces DNS resolution validation and forces
+    TCP connection directly to the verified IP address, preventing DNS rebinding (TOCTOU) attacks.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pool._network_backend = PinningSyncBackend()
+
+
+class AsyncPinningTransport(httpx.AsyncHTTPTransport):
+    """
+    SSRF-hardened AsyncHTTPTransport that enforces DNS resolution validation and forces
+    TCP connection directly to the verified IP address, preventing DNS rebinding (TOCTOU) attacks.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pool._network_backend = AsyncPinningBackend()
+
+
 
 def get_security_llm() -> LLM:
     """Returns the benchmark-approved model for Security Auditing."""
@@ -21,7 +155,7 @@ def get_security_llm() -> LLM:
     return LLM(
         model=model,
         api_key=api_key,
-        temperature=0.1,
+        temperature=0,
     )
 
 
@@ -37,14 +171,14 @@ def get_performance_llm() -> LLM:
 
 
 def get_synthesis_llm() -> LLM:
-    """Returns the benchmark-approved 120B reasoning model for Synthesis & Fix Prompts."""
-    model = os.getenv("SYNTH_AGENT_MODEL", "groq/openai/gpt-oss-120b")
+    """Returns the model for Synthesis & Fix Prompts."""
+    model = os.getenv("SYNTH_AGENT_MODEL", "gemini/gemini-3.1-flash-lite")
     if "groq" in model:
         api_key = os.getenv("GROQ_API_KEY")
         kwargs = {
             "model": model,
             "api_key": api_key,
-            "temperature": 0.1,
+            "temperature": 0,
             "max_tokens": 3500,
         }
         if "openai/" in model:
@@ -55,7 +189,7 @@ def get_synthesis_llm() -> LLM:
         return LLM(
             model=model,
             api_key=api_key,
-            temperature=0.1,
+            temperature=0,
         )
 
 

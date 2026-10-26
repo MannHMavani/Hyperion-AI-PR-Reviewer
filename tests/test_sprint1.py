@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.pr_review_crew.schemas import CodeIssue, AgentFixPrompt, PullRequestReviewOutput
 from src.pr_review_crew.tools.local_git_tool import LocalGitDiffTool
 from src.pr_review_crew.tools.github_diff_tool import GitHubPRDiffTool, PostGitHubCommentTool
-from src.pr_review_crew.crew import PRReviewCrew
+from src.pr_review_crew.crew import PRReviewCrew, is_safe_repository_url
+
 
 
 def test_schemas_instantiation_and_serialization():
@@ -116,8 +117,62 @@ def test_crew_instantiation_and_yaml_loading():
     print("\n✅ All Sprint 1 checks passed successfully!")
 
 
+def test_is_safe_repository_url():
+    """Verify SSRF protection and repository URL allowlisting."""
+    assert is_safe_repository_url("https://github.com/mannmavani1/ai-pr-reviewer.git") is True
+    assert is_safe_repository_url("https://gitlab.com/group/repo.git") is True
+    # Disallowed domains
+    assert is_safe_repository_url("https://evil-attacker.com/repo.git") is False
+    # Non-HTTP schemes
+    assert is_safe_repository_url("file:///etc/passwd") is False
+    assert is_safe_repository_url("ftp://github.com/repo") is False
+    # Metadata / loopback / private IP SSRF
+    assert is_safe_repository_url("http://169.254.169.254/latest/meta-data") is False
+    assert is_safe_repository_url("http://127.0.0.1:8000/internal") is False
+    assert is_safe_repository_url("http://localhost/repo") is False
+    assert is_safe_repository_url("") is False
+    assert is_safe_repository_url(None) is False
+
+
+def test_pinning_transport():
+    """Verify PinningTransport forces connection to resolved IP and blocks loopback and private IPs."""
+    import httpx
+    from src.pr_review_crew.crew import PinningTransport
+
+    client = httpx.Client(transport=PinningTransport())
+    with pytest.raises(httpx.ConnectError) as exc_info:
+        client.get("http://127.0.0.1:8000")
+    assert "SSRF blocked" in str(exc_info.value)
+
+    with pytest.raises(httpx.ConnectError) as exc_info2:
+        client.get("http://169.254.169.254/latest/meta-data")
+    assert "SSRF blocked" in str(exc_info2.value)
+
+
+def test_post_github_comment_tool_sync_execution():
+    """Verify PostGitHubCommentTool sync methods execute synchronously and never return un-awaited coroutines."""
+    import asyncio
+    from unittest.mock import patch, AsyncMock
+    from src.pr_review_crew.tools.github_diff_tool import PostGitHubCommentTool
+
+    tool = PostGitHubCommentTool()
+    with patch("src.pr_review_crew.tools.github_diff_tool.post_initial_review_comment_async", new=AsyncMock(return_value=12345)):
+        res = tool.post_initial_review_comment("octocat/Hello-World", 42)
+        assert res == 12345
+        assert not asyncio.iscoroutine(res)
+
+    with patch("src.pr_review_crew.tools.github_diff_tool.post_or_edit_github_comment_async", new=AsyncMock(return_value="Successfully updated")):
+        res2 = tool.update_review_comment("octocat/Hello-World", 42, 12345, "Review Content")
+        assert res2 == "Successfully updated"
+        assert not asyncio.iscoroutine(res2)
+
+
 if __name__ == "__main__":
     test_schemas_instantiation_and_serialization()
     test_local_git_diff_tool()
     test_github_diff_tool_without_token()
     test_crew_instantiation_and_yaml_loading()
+    test_is_safe_repository_url()
+    test_pinning_transport()
+    test_post_github_comment_tool_sync_execution()
+

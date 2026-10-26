@@ -1,0 +1,25 @@
+# Core Web Service
+fastapi==0.162.0
+uvicorn[standard]==0.54.0
+httpx==0.28.1
+
+# Multi-Agent Orchestration & LLM
+crewai[google-genai,tools]==1.15.30
+crewai-tools==1.15.30
+google-genai==1.65.0
+groq==1.7.0
+pydantic==2.12.5
+python-dotenv==1.2.4
+PyYAML==6.0.3
+
+# Git & GitHub Integrations
+PyGithub==2.10.0
+GitPython==3.2.1
+requests==2.34.2
+
+# Testing & Quality
+pytest==9.1.1
+
+
+
+
