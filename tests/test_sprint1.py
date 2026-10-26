@@ -149,6 +149,24 @@ def test_pinning_transport():
     assert "SSRF blocked" in str(exc_info2.value)
 
 
+def test_post_github_comment_tool_sync_execution():
+    """Verify PostGitHubCommentTool sync methods execute synchronously and never return un-awaited coroutines."""
+    import asyncio
+    from unittest.mock import patch, AsyncMock
+    from src.pr_review_crew.tools.github_diff_tool import PostGitHubCommentTool
+
+    tool = PostGitHubCommentTool()
+    with patch("src.pr_review_crew.tools.github_diff_tool.post_initial_review_comment_async", new=AsyncMock(return_value=12345)):
+        res = tool.post_initial_review_comment("octocat/Hello-World", 42)
+        assert res == 12345
+        assert not asyncio.iscoroutine(res)
+
+    with patch("src.pr_review_crew.tools.github_diff_tool.post_or_edit_github_comment_async", new=AsyncMock(return_value="Successfully updated")):
+        res2 = tool.update_review_comment("octocat/Hello-World", 42, 12345, "Review Content")
+        assert res2 == "Successfully updated"
+        assert not asyncio.iscoroutine(res2)
+
+
 if __name__ == "__main__":
     test_schemas_instantiation_and_serialization()
     test_local_git_diff_tool()
@@ -156,4 +174,5 @@ if __name__ == "__main__":
     test_crew_instantiation_and_yaml_loading()
     test_is_safe_repository_url()
     test_pinning_transport()
+    test_post_github_comment_tool_sync_execution()
 

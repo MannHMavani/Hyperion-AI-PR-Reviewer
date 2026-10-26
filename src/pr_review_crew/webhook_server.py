@@ -12,6 +12,7 @@ import hashlib
 import logging
 from pathlib import Path
 from typing import Dict, Any, Optional
+from functools import lru_cache
 
 # Ensure project root is in sys.path regardless of working directory
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -63,15 +64,11 @@ SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 _global_review_semaphore = asyncio.Semaphore(3)
 _review_semaphore = _global_review_semaphore  # backward-compatible alias
 
-# 2. Dictionary-based Lock to serialize processing per PR
-_pr_locks: Dict[str, asyncio.Lock] = {}
 
-
+@lru_cache(maxsize=1024)
 def get_pr_lock(pr_key: str) -> asyncio.Lock:
-    """Retrieves or creates a dedicated asyncio.Lock for the specified PR identifier."""
-    if pr_key not in _pr_locks:
-        _pr_locks[pr_key] = asyncio.Lock()
-    return _pr_locks[pr_key]
+    """Retrieves or creates a dedicated bounded asyncio.Lock for the specified PR identifier."""
+    return asyncio.Lock()
 
 
 _review_executor = ThreadPoolExecutor(
@@ -198,8 +195,10 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
     logger.info(f"▶️ Starting automated review job for {repo_name} PR #{pr_number}: '{pr_title}'")
     comment_tool = PostGitHubCommentTool()
     comment_id = comment_tool.post_initial_review_comment(repo_name, pr_number)
-    if comment_id:
+    if comment_id and isinstance(comment_id, int):
         logger.info(f"Posted initial in-progress comment (ID: {comment_id}) on {repo_name} PR #{pr_number}")
+    else:
+        logger.warning(f"Could not post initial in-progress comment on {repo_name} PR #{pr_number} (comment_id={comment_id})")
 
     try:
         # Step 1: Fetch PR unified diff
@@ -208,9 +207,9 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
 
         if not diff_content or diff_content.startswith("Error"):
             logger.error(f"Failed to fetch diff for {repo_name} PR #{pr_number}: {diff_content}")
-            if comment_id:
+            if comment_id and isinstance(comment_id, int):
                 comment_tool.update_review_comment(
-                    repo_name, pr_number, comment_id, f"## 🤖 AI Code Review\n\n❌ **Analysis aborted:** {diff_content}"
+                    repo_name, pr_number, comment_id, f"## ⚡ Hyperion · AI Code Review\n\n❌ **Analysis aborted:** {diff_content}"
                 )
             return
 
@@ -230,30 +229,42 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
             review_markdown = str(crew_result)
 
         # Step 4: Edit initial comment in-place with final review (or post new if none existed)
-        if comment_id:
+        if comment_id and isinstance(comment_id, int):
             post_response = comment_tool.update_review_comment(
                 repo_name=repo_name,
                 pr_number=pr_number,
                 comment_id=comment_id,
                 review_body=review_markdown,
             )
-            logger.info(f"✅ Successfully updated review comment {comment_id} on {repo_name} PR #{pr_number}.")
+            if "Error" in post_response:
+                logger.error(f"Failed to update comment {comment_id}: {post_response}. Falling back to posting new comment...")
+                post_response = comment_tool._run(
+                    repo_name=repo_name,
+                    pr_number=pr_number,
+                    comment_body=review_markdown,
+                )
+                logger.info(f"Fallback comment post response: {post_response}")
+            else:
+                logger.info(f"✅ Successfully updated review comment {comment_id} on {repo_name} PR #{pr_number}.")
         else:
             post_response = comment_tool._run(
                 repo_name=repo_name,
                 pr_number=pr_number,
                 comment_body=review_markdown,
             )
-            logger.info(f"✅ Successfully posted new review comment for {repo_name} PR #{pr_number}. Response: {post_response}")
+            if "Error" in post_response:
+                logger.error(f"Failed to post review comment for {repo_name} PR #{pr_number}: {post_response}")
+            else:
+                logger.info(f"✅ Successfully posted new review comment for {repo_name} PR #{pr_number}. Response: {post_response}")
 
     except Exception as exc:
         logger.exception(f"❌ Error during PR review execution for {repo_name} PR #{pr_number}: {exc}")
-        if comment_id:
+        if comment_id and isinstance(comment_id, int):
             try:
                 failure_body = (
-                    f"## 🤖 AI Code Review\n\n"
+                    f"## ⚡ Hyperion · AI Code Review\n\n"
                     f"⚠️ *An error occurred while analyzing this pull request.*\n\n"
-                    f"**Details:** `{str(exc)}`"
+                    f"**Details:** Internal review pipeline failure. Please check logs."
                 )
                 comment_tool.update_review_comment(repo_name, pr_number, comment_id, failure_body)
             except Exception:

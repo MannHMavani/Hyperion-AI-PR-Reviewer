@@ -7,11 +7,14 @@ Security Note: Strictly operates via HTTPS APIs; never invokes raw subprocess co
 import os
 import re
 import asyncio
+import logging
 import concurrent.futures
 from typing import Type, Optional, Dict
 import httpx
 from pydantic import BaseModel, Field
 from crewai.tools import BaseTool
+
+logger = logging.getLogger("pr_review_tools")
 
 # Strict pattern for repository identifiers to prevent SSRF and path traversal
 REPO_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
@@ -141,7 +144,11 @@ async def post_or_edit_github_comment_async(
 async def post_initial_review_comment_async(repo_name: str, pr_number: int) -> Optional[int]:
     """Posts the initial in-progress comment asynchronously and returns the comment ID."""
     github_token = os.getenv("GITHUB_TOKEN")
-    if not github_token or not REPO_NAME_PATTERN.match(repo_name):
+    if not github_token:
+        logger.error("GITHUB_TOKEN environment variable is not set; cannot post initial comment.")
+        return None
+    if not REPO_NAME_PATTERN.match(repo_name):
+        logger.error(f"Invalid repo_name '{repo_name}' for post_initial_review_comment.")
         return None
 
     initial_body = (
@@ -164,9 +171,16 @@ async def post_initial_review_comment_async(repo_name: str, pr_number: int) -> O
                 json={"body": initial_body},
             )
             if resp.status_code in (200, 201):
-                return resp.json().get("id")
+                comment_id = resp.json().get("id")
+                logger.info(f"Successfully posted initial review comment #{comment_id} on {repo_name} PR #{pr_number}")
+                return comment_id
+            logger.warning(
+                f"Failed to post initial review comment to {repo_name} PR #{pr_number}: "
+                f"HTTP {resp.status_code} - {resp.text}"
+            )
             return None
-    except Exception:
+    except Exception as exc:
+        logger.error(f"Exception posting initial review comment to {repo_name} PR #{pr_number}: {exc}")
         return None
 
 
@@ -211,8 +225,19 @@ class PostGitHubCommentTool(BaseTool):
     async def _arun(self, repo_name: str, pr_number: int, comment_body: str, comment_id: Optional[int] = None) -> str:
         return await post_or_edit_github_comment_async(repo_name, pr_number, comment_body, comment_id)
 
-    async def post_initial_review_comment(self, repo_name: str, pr_number: int) -> Optional[int]:
+    def post_initial_review_comment(self, repo_name: str, pr_number: int) -> Optional[int]:
+        """Synchronously posts initial in-progress comment (safe to call from sync worker threads)."""
+        res = _run_async_safely(post_initial_review_comment_async(repo_name, pr_number))
+        return res if isinstance(res, int) else None
+
+    def update_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str) -> str:
+        """Synchronously updates an existing comment (safe to call from sync worker threads)."""
+        return _run_async_safely(post_or_edit_github_comment_async(repo_name, pr_number, review_body, comment_id=comment_id))
+
+    async def apost_initial_review_comment(self, repo_name: str, pr_number: int) -> Optional[int]:
+        """Asynchronously posts initial in-progress comment."""
         return await post_initial_review_comment_async(repo_name, pr_number)
 
-    async def update_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str) -> str:
+    async def aupdate_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str) -> str:
+        """Asynchronously updates an existing comment."""
         return await post_or_edit_github_comment_async(repo_name, pr_number, review_body, comment_id=comment_id)
