@@ -105,15 +105,20 @@ def validate_repo_name(repo_name: str) -> bool:
     return bool(repo_name and REPO_NAME_PATTERN.match(repo_name))
 
 
+import threading
+
+
 class BoundedTTLCache:
     """
-    O(1) bounded in-memory cache with chronological TTL expiration using OrderedDict.
+    Thread-safe O(1) bounded in-memory cache with chronological TTL expiration using OrderedDict.
+    Protected by threading.RLock to prevent concurrent mutation collisions across worker threads.
     Enforces maxsize and instant O(1) eviction of the oldest entries, avoiding O(N) dict scans.
     """
     def __init__(self, maxsize: int = 1000, ttl: int = 180):
         self.maxsize = maxsize
         self.ttl = ttl
         self._cache: OrderedDict[str, float] = OrderedDict()
+        self._lock = threading.RLock()
 
     def _evict_expired(self, current_time: float) -> None:
         """Evicts expired entries in chronological O(1) order from the front of OrderedDict."""
@@ -126,57 +131,66 @@ class BoundedTTLCache:
 
     def get(self, key: str, default: float = 0.0) -> float:
         now = time.time()
-        self._evict_expired(now)
-        if key in self._cache:
-            ts = self._cache[key]
-            if now - ts < self.ttl:
-                return ts
-            del self._cache[key]
-        return default
+        with self._lock:
+            self._evict_expired(now)
+            if key in self._cache:
+                ts = self._cache[key]
+                if now - ts < self.ttl:
+                    return ts
+                del self._cache[key]
+            return default
 
     def set(self, key: str, value: Optional[float] = None) -> None:
         now = time.time()
         val = value if value is not None else now
-        if key in self._cache:
-            del self._cache[key]
-        elif len(self._cache) >= self.maxsize:
-            self._cache.popitem(last=False)  # O(1) eviction of the oldest entry
-        self._cache[key] = val
+        with self._lock:
+            if key in self._cache:
+                del self._cache[key]
+            elif len(self._cache) >= self.maxsize:
+                self._cache.popitem(last=False)  # O(1) eviction of the oldest entry
+            self._cache[key] = val
 
     def __getitem__(self, key: str) -> float:
-        return self._cache[key]
+        with self._lock:
+            return self._cache[key]
 
     def __setitem__(self, key: str, value: float) -> None:
         self.set(key, value)
 
     def __len__(self) -> int:
-        self._evict_expired(time.time())
-        return len(self._cache)
+        now = time.time()
+        with self._lock:
+            self._evict_expired(now)
+            return len(self._cache)
 
     def __contains__(self, key: str) -> bool:
         now = time.time()
-        self._evict_expired(now)
-        if key in self._cache:
-            if now - self._cache[key] < self.ttl:
-                return True
-            del self._cache[key]
-        return False
+        with self._lock:
+            self._evict_expired(now)
+            if key in self._cache:
+                if now - self._cache[key] < self.ttl:
+                    return True
+                del self._cache[key]
+            return False
 
     def __delitem__(self, key: str) -> None:
-        if key in self._cache:
-            del self._cache[key]
+        with self._lock:
+            if key in self._cache:
+                del self._cache[key]
 
     def pop(self, key: str, default: Any = None) -> Any:
         now = time.time()
-        self._evict_expired(now)
-        if key in self._cache:
-            val = self._cache.pop(key)
-            if now - val < self.ttl:
-                return val
-        return default
+        with self._lock:
+            self._evict_expired(now)
+            if key in self._cache:
+                val = self._cache.pop(key)
+                if now - val < self.ttl:
+                    return val
+            return default
 
     def clear(self) -> None:
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
 
 
 # Bounded in-memory cooldown cache (max 1000 PRs, 3-minute TTL)
