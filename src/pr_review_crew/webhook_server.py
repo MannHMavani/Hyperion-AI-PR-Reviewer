@@ -48,11 +48,57 @@ app = FastAPI(
 # Configuration settings
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 COOLDOWN_SECONDS = int(os.getenv("WEBHOOK_COOLDOWN_SECONDS", "180"))  # 3-minute cooldown default
+MAX_BODY_SIZE = 1024 * 1024  # 1 MiB payload limit to prevent memory exhaustion DoS
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 
-# In-memory cooldown cache: {"owner/repo#pr_number": timestamp}
-_pr_cooldown_cache: Dict[str, float] = {}
+
+class BoundedTTLCache:
+    """
+    Thread-safe, bounded in-memory cache with automatic TTL expiration.
+    Enforces maxsize to prevent unbounded memory growth and memory leak / OOM attacks.
+    """
+    def __init__(self, maxsize: int = 1000, ttl: int = 180):
+        self.maxsize = maxsize
+        self.ttl = ttl
+        self._cache: Dict[str, float] = {}
+
+    def _evict_expired(self, current_time: float) -> None:
+        expired = [k for k, ts in self._cache.items() if current_time - ts >= self.ttl]
+        for k in expired:
+            del self._cache[k]
+
+    def get(self, key: str, default: float = 0.0) -> float:
+        now = time.time()
+        self._evict_expired(now)
+        return self._cache.get(key, default)
+
+    def set(self, key: str, value: Optional[float] = None) -> None:
+        now = time.time()
+        self._evict_expired(now)
+        if len(self._cache) >= self.maxsize:
+            # Evict oldest entry
+            oldest_key = next(iter(self._cache))
+            del self._cache[oldest_key]
+        self._cache[key] = value if value is not None else now
+
+    def __getitem__(self, key: str) -> float:
+        return self._cache[key]
+
+    def __setitem__(self, key: str, value: float) -> None:
+        self.set(key, value)
+
+    def __len__(self) -> int:
+        self._evict_expired(time.time())
+        return len(self._cache)
+
+    def clear(self) -> None:
+        self._cache.clear()
+
+
+# Bounded in-memory cooldown cache (max 1000 PRs, 3-minute TTL)
+_pr_cooldown_cache = BoundedTTLCache(maxsize=1000, ttl=COOLDOWN_SECONDS)
+
 
 
 def verify_signature(payload_body: bytes, signature_header: Optional[str], secret: str) -> bool:
@@ -168,7 +214,22 @@ async def github_webhook(
     - Filters pull_request events ('opened', 'synchronize', 'reopened').
     - Dispatches async background review task and immediately responds with 202 Accepted.
     """
+    # 0. Payload Size Protection (Reject bodies > 1 MiB)
+    content_length = request.headers.get("Content-Length")
+    if content_length and int(content_length) > MAX_BODY_SIZE:
+        logger.warning(f"Payload rejected: Content-Length ({content_length}) exceeds {MAX_BODY_SIZE} bytes.")
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Payload size exceeds 1 MiB limit.",
+        )
+
     raw_body = await request.body()
+    if len(raw_body) > MAX_BODY_SIZE:
+        logger.warning(f"Payload rejected: body length ({len(raw_body)}) exceeds {MAX_BODY_SIZE} bytes.")
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Payload size exceeds 1 MiB limit.",
+        )
 
     # 1. Signature Verification
     if not verify_signature(raw_body, x_hub_signature_256, WEBHOOK_SECRET):

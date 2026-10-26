@@ -237,3 +237,39 @@ def test_webhook_cooldown_deduplication(monkeypatch):
     assert "Cooldown active" in res2.json()["reason"]
     # Background job should still only have run once
     assert len(called_jobs) == 1
+
+
+def test_webhook_oversized_payload_rejected():
+    """Payloads exceeding MAX_BODY_SIZE (1 MiB) must be rejected with 413."""
+    oversized_body = b"A" * (1024 * 1024 + 10)  # > 1 MiB
+    sig = generate_signature(oversized_body)
+
+    response = client.post(
+        "/webhook",
+        content=oversized_body,
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": str(len(oversized_body)),
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 413
+    assert "exceeds 1 MiB limit" in response.json()["detail"]
+
+
+def test_bounded_ttl_cache_eviction():
+    """Verify BoundedTTLCache respects maxsize and evicts entries without memory leaks."""
+    from src.pr_review_crew.webhook_server import BoundedTTLCache
+    cache = BoundedTTLCache(maxsize=3, ttl=10)
+    cache.set("pr#1")
+    cache.set("pr#2")
+    cache.set("pr#3")
+    assert len(cache) == 3
+
+    # Adding a 4th entry must evict the oldest entry ("pr#1")
+    cache.set("pr#4")
+    assert len(cache) == 3
+    assert cache.get("pr#1") == 0.0
+    assert cache.get("pr#4") > 0.0
+

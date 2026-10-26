@@ -55,24 +55,24 @@ synthesis_task:
     Review and synthesize the outputs from both the Security Auditor and Performance Optimizer.
     
     Your objectives:
-    1. Arbitrate conflicting severity ratings, eliminate duplicate findings, and filter false positives.
-    2. Formulate an executive 2-3 sentence summary of the pull request and its overall engineering health.
-    3. Compute objective health scores:
+    1. Be concise, direct, and high-signal. Prioritize only genuine, actionable issues (max 3-4 top issues).
+    2. Eliminate duplicate findings, theoretical noise, and false positives.
+    3. Formulate an executive 1-2 sentence summary of the pull request.
+    4. Compute objective health scores:
        - security_score (0-100)
        - performance_score (0-100)
        - confidence_score (0-100)
-    4. Render the final merge recommendation:
+    5. Render the final merge recommendation:
        - 'APPROVE': Clean PR, zero CRITICAL/HIGH findings, minor nits only.
        - 'REQUEST_CHANGES': Contains at least one CRITICAL or HIGH severity security/performance flaw.
        - 'COMMENT': Architectural suggestions or moderate improvements needed.
-    5. Draft an actionable AGENT FIX PROMPT:
-       - Direct, numbered instructions formatted for an autonomous AI coding agent (e.g. Antigravity, Cursor)
-       - Target files and functions clearly indicated
-       - Required logic changes clearly specified
-    6. Compile a testable VERIFICATION CHECKLIST with markdown checkbox items (`- [ ]`).
-    7. Note positive highlights and good practices demonstrated in the PR.
+    6. Draft a concise AGENT FIX PROMPT:
+       - Short, direct instructions for an autonomous AI coding agent
+       - Clear target files and exact logic replacements
+    7. Compile a 3-5 item testable VERIFICATION CHECKLIST (`- [ ]`).
+    8. Note 2-3 positive highlights.
   expected_output: >
-    A fully populated PullRequestReviewOutput Pydantic structure adhering strictly to the schema.
+    A concise, high-signal PullRequestReviewOutput structure adhering strictly to the schema.
   agent: tech_lead
   context:
     - security_audit_task

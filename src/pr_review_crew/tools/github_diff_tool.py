@@ -33,7 +33,7 @@ class GitHubPRDiffTool(BaseTool):
         try:
             from github import Github, Auth
             auth = Auth.Token(github_token)
-            g = Github(auth=auth)
+            g = Github(auth=auth, timeout=15)
             repo = g.get_repo(repo_name)
             pull = repo.get_pull(pr_number)
 
@@ -88,7 +88,7 @@ class PostGitHubCommentTool(BaseTool):
         try:
             from github import Github, Auth
             auth = Auth.Token(github_token)
-            g = Github(auth=auth)
+            g = Github(auth=auth, timeout=15)
             repo = g.get_repo(repo_name)
             pull = repo.get_pull(pr_number)
             comment = pull.create_issue_comment(comment_body)
