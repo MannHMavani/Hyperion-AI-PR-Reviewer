@@ -92,6 +92,7 @@ benchmark_*_results.json
 .vscode/
 *.sublime-project
 *.sublime-workspace
+.agents/
 
 # ==============================================================================
 # OS Metadata
