@@ -34,7 +34,7 @@ def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: st
     perf_badge = "🟢" if pr_output.performance_score >= 80 else ("🟡" if pr_output.performance_score >= 50 else "🔴")
 
     lines = [
-        f"## 🤖 AI Review: **{verdict_badge}**",
+        f"## ⚡ Hyperion Code Review: **{verdict_badge}**",
         f"> {pr_output.pr_summary}",
         "",
         f"**Health:** 🔒 Security: {sec_badge} `{pr_output.security_score}/100` · ⚡ Performance: {perf_badge} `{pr_output.performance_score}/100` · 🎯 Confidence: `{pr_output.confidence_score}%`",

@@ -209,7 +209,7 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
             logger.error(f"Failed to fetch diff for {repo_name} PR #{pr_number}: {diff_content}")
             if comment_id and isinstance(comment_id, int):
                 comment_tool.update_review_comment(
-                    repo_name, pr_number, comment_id, f"## ⚡ Hyperion · AI Code Review\n\n❌ **Analysis aborted:** {diff_content}"
+                    repo_name, pr_number, comment_id, f"## ⚡ Hyperion Code Review\n\n❌ **Analysis aborted:** {diff_content}"
                 )
             return
 
@@ -262,7 +262,7 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
         if comment_id and isinstance(comment_id, int):
             try:
                 failure_body = (
-                    f"## ⚡ Hyperion · AI Code Review\n\n"
+                    f"## ⚡ Hyperion Code Review\n\n"
                     f"⚠️ *An error occurred while analyzing this pull request.*\n\n"
                     f"**Details:** Internal review pipeline failure. Please check logs."
                 )

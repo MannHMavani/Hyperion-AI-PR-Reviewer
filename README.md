@@ -59,7 +59,7 @@ Fill in the fields exactly as follows:
 1. Open a new Pull Request in your repository (or push a commit to an existing PR).
 2. Within **1–2 seconds**, Hyperion posts an initial acknowledgement:
    ```markdown
-   ## ⚡ Hyperion · AI Code Review
+   ## ⚡ Hyperion Code Review
    > ⏳ **Reviewing your changes...**
    > 
    > Running 3 automated audits on this pull request:
