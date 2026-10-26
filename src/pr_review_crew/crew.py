@@ -4,6 +4,9 @@ Wires agents and tasks with benchmark-validated LLMs (gemini-3.1-flash-lite and 
 """
 
 import os
+import ipaddress
+import socket
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 from crewai import Agent, Crew, Process, Task, LLM
 from crewai.project import CrewBase, agent, crew, task
@@ -13,6 +16,35 @@ from src.pr_review_crew.tools.local_git_tool import LocalGitDiffTool
 
 load_dotenv()
 
+ALLOWED_GIT_DOMAINS = {"github.com", "gitlab.com"}
+
+
+def is_safe_repository_url(url: str) -> bool:
+    """
+    Validates repository URLs using urllib.parse.urlparse and DNS resolution
+    to ensure requests only target approved domains (github.com, gitlab.com)
+    and strictly block SSRF, loopback addresses, and private cloud metadata endpoints.
+    """
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url.strip())
+        if parsed.scheme.lower() not in ("https", "git"):
+            return False
+        hostname = (parsed.hostname or "").lower()
+        if not hostname:
+            return False
+        if not any(hostname == domain or hostname.endswith(f".{domain}") for domain in ALLOWED_GIT_DOMAINS):
+            return False
+        ip = socket.gethostbyname(hostname)
+        ip_obj = ipaddress.ip_address(ip)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 
 def get_security_llm() -> LLM:
     """Returns the benchmark-approved model for Security Auditing."""
@@ -21,7 +53,7 @@ def get_security_llm() -> LLM:
     return LLM(
         model=model,
         api_key=api_key,
-        temperature=0.1,
+        temperature=0,
     )
 
 
@@ -44,7 +76,7 @@ def get_synthesis_llm() -> LLM:
         kwargs = {
             "model": model,
             "api_key": api_key,
-            "temperature": 0.1,
+            "temperature": 0,
             "max_tokens": 3500,
         }
         if "openai/" in model:
@@ -55,7 +87,7 @@ def get_synthesis_llm() -> LLM:
         return LLM(
             model=model,
             api_key=api_key,
-            temperature=0.1,
+            temperature=0,
         )
 
 

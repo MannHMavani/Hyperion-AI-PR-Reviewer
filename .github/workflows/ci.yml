@@ -28,8 +28,8 @@ jobs:
 
       - name: Run Pytest Suite
         env:
-          GITHUB_TOKEN: "fake_token_for_ci_tests"
-          GITHUB_WEBHOOK_SECRET: "ci_webhook_secret_test_key_12345678"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_WEBHOOK_SECRET: ${{ secrets.GITHUB_WEBHOOK_SECRET }}
         run: |
           pytest tests/ -v
 

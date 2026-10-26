@@ -13,7 +13,8 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.pr_review_crew.schemas import CodeIssue, AgentFixPrompt, PullRequestReviewOutput
 from src.pr_review_crew.tools.local_git_tool import LocalGitDiffTool
 from src.pr_review_crew.tools.github_diff_tool import GitHubPRDiffTool, PostGitHubCommentTool
-from src.pr_review_crew.crew import PRReviewCrew
+from src.pr_review_crew.crew import PRReviewCrew, is_safe_repository_url
+
 
 
 def test_schemas_instantiation_and_serialization():
@@ -116,8 +117,26 @@ def test_crew_instantiation_and_yaml_loading():
     print("\n✅ All Sprint 1 checks passed successfully!")
 
 
+def test_is_safe_repository_url():
+    """Verify SSRF protection and repository URL allowlisting."""
+    assert is_safe_repository_url("https://github.com/mannmavani1/ai-pr-reviewer.git") is True
+    assert is_safe_repository_url("https://gitlab.com/group/repo.git") is True
+    # Disallowed domains
+    assert is_safe_repository_url("https://evil-attacker.com/repo.git") is False
+    # Non-HTTP schemes
+    assert is_safe_repository_url("file:///etc/passwd") is False
+    assert is_safe_repository_url("ftp://github.com/repo") is False
+    # Metadata / loopback / private IP SSRF
+    assert is_safe_repository_url("http://169.254.169.254/latest/meta-data") is False
+    assert is_safe_repository_url("http://127.0.0.1:8000/internal") is False
+    assert is_safe_repository_url("http://localhost/repo") is False
+    assert is_safe_repository_url("") is False
+    assert is_safe_repository_url(None) is False
+
+
 if __name__ == "__main__":
     test_schemas_instantiation_and_serialization()
     test_local_git_diff_tool()
     test_github_diff_tool_without_token()
     test_crew_instantiation_and_yaml_loading()
+    test_is_safe_repository_url()
