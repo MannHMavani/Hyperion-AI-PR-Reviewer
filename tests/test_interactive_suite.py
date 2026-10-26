@@ -21,6 +21,7 @@ from src.pr_review_crew.webhook_server import app, WEBHOOK_SECRET, _pr_cooldown_
 from src.pr_review_crew.schemas import CodeIssue
 from src.pr_review_crew.tools.github_diff_tool import (
     build_inline_comments,
+    parse_valid_diff_lines,
     submit_github_pr_review_async,
     commit_file_to_branch_async,
     PostGitHubCommentTool,
@@ -65,6 +66,32 @@ def test_build_inline_comments_with_suggestions():
     assert comment["side"] == "RIGHT"
     assert "```suggestion" in comment["body"]
     assert "PinningTransport" in comment["body"]
+
+    # Test with diff filtering
+    sample_diff = (
+        "--- a/src/service.py\n"
+        "+++ b/src/service.py\n"
+        "@@ -40,5 +40,10 @@\n"
+        " context\n"
+    )
+    valid_map = parse_valid_diff_lines(sample_diff)
+    filtered_inline = build_inline_comments(issues, valid_diff_lines=valid_map)
+    assert len(filtered_inline) == 1
+    assert filtered_inline[0]["line"] == 42
+
+    # Issue outside diff range [40, 50) must be skipped
+    issues_outside = [
+        CodeIssue(
+            file_path="src/service.py",
+            line_number=999,
+            category="SECURITY",
+            severity="HIGH",
+            title="Outside Diff",
+            exploit_or_impact="None",
+            suggested_fix="pass",
+        )
+    ]
+    assert len(build_inline_comments(issues_outside, valid_diff_lines=valid_map)) == 0
 
 
 @pytest.mark.anyio

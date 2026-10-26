@@ -31,6 +31,7 @@ from src.pr_review_crew.tools.github_diff_tool import (
     GitHubPRDiffTool,
     PostGitHubCommentTool,
     build_inline_comments,
+    parse_valid_diff_lines,
 )
 from src.pr_review_crew.schemas import PullRequestReviewOutput
 from src.pr_review_crew.main import format_markdown_review
@@ -285,7 +286,8 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
 
         # Step 5: If there are line-specific issues, submit inline annotations via GitHub Reviews API
         if isinstance(pydantic_output, PullRequestReviewOutput) and pydantic_output.issues:
-            inline_comments = build_inline_comments(pydantic_output.issues)
+            valid_diff_lines = parse_valid_diff_lines(diff_content) if diff_content else None
+            inline_comments = build_inline_comments(pydantic_output.issues, valid_diff_lines=valid_diff_lines)
             if inline_comments:
                 review_event = "REQUEST_CHANGES" if pydantic_output.merge_recommendation == "REQUEST_CHANGES" else "COMMENT"
                 try:

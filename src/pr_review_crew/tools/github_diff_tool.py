@@ -10,7 +10,7 @@ import base64
 import asyncio
 import logging
 import concurrent.futures
-from typing import Type, Optional, Dict, List, Any, Tuple
+from typing import Type, Optional, Dict, List, Any, Tuple, Set
 import httpx
 from pydantic import BaseModel, Field
 from crewai.tools import BaseTool
@@ -477,9 +477,34 @@ async def commit_file_to_branch_async(
         return {"success": False, "error": str(exc)}
 
 
-def build_inline_comments(issues: list) -> List[Dict[str, Any]]:
+def parse_valid_diff_lines(diff_text: str) -> Dict[str, Set[int]]:
+    """
+    Parses a unified git diff string and returns a mapping of file_path -> set of valid line numbers
+    present in the diff hunks (the 'new' file lines, designated by +start,count).
+    """
+    valid_map: Dict[str, Set[int]] = {}
+    current_file: Optional[str] = None
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            if current_file not in valid_map:
+                valid_map[current_file] = set()
+        elif line.startswith("@@") and current_file:
+            match = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            if match:
+                start = int(match.group(1))
+                count = int(match.group(2)) if match.group(2) else 1
+                valid_map[current_file].update(range(start, start + count))
+    return valid_map
+
+
+def build_inline_comments(
+    issues: list,
+    valid_diff_lines: Optional[Dict[str, Set[int]]] = None,
+) -> List[Dict[str, Any]]:
     """
     Formats CodeIssue objects into GitHub Review inline comment structures with ```suggestion blocks.
+    If valid_diff_lines is provided, filters out comments on lines not present in the PR diff hunks.
     """
     comments = []
     for issue in issues:
@@ -487,6 +512,15 @@ def build_inline_comments(issues: list) -> List[Dict[str, Any]]:
         line_number = getattr(issue, "line_number", None)
         if not file_path or not line_number or not isinstance(line_number, int) or line_number <= 0:
             continue
+
+        clean_path = file_path.lstrip("./")
+        if valid_diff_lines is not None:
+            valid_set = valid_diff_lines.get(file_path) or valid_diff_lines.get(clean_path)
+            if not valid_set or line_number not in valid_set:
+                logger.debug(
+                    f"Skipping inline comment for {file_path}:{line_number} - line is outside PR diff hunks."
+                )
+                continue
 
         category = getattr(issue, "category", "GENERAL")
         severity = getattr(issue, "severity", "MEDIUM")
@@ -517,7 +551,7 @@ def build_inline_comments(issues: list) -> List[Dict[str, Any]]:
                 lines.append("```")
 
         comments.append({
-            "path": file_path,
+            "path": clean_path,
             "line": line_number,
             "side": "RIGHT",
             "body": "\n".join(lines),
