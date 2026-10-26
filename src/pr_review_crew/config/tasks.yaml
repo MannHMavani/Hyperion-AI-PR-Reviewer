@@ -44,7 +44,7 @@ performance_audit_task:
     For each issue:
     - Detail the exact bottleneck and operational degradation under high throughput
     - Affected file and line numbers
-    - Complete, optimized Python replacement code implementing batching, caching, or async I/O
+    - Complete, optimized replacement code in the target programming language implementing batching, caching, or async I/O
   expected_output: >
     Thorough performance evaluation detailing bottlenecks, complexity analysis, and
     high-throughput refactored code blocks.
@@ -56,21 +56,23 @@ synthesis_task:
     
     Your objectives:
     1. Be concise, direct, and high-signal. Prioritize only genuine, actionable issues (max 3-4 top issues).
-    2. Eliminate duplicate findings, theoretical noise, and false positives. Strictly verify findings against the diff: DO NOT flag hypothetical issues (e.g., do NOT claim unsafe YAML or command injection unless `yaml.load` or `shell=True` literally exists in the diff).
-    3. Formulate an executive 1-2 sentence summary of the pull request.
-    4. Compute objective health scores:
+    2. STRICT DIFF SCOPE: You MUST ONLY raise findings on files that are explicitly modified in the git diff (under "## Changed Files:"). NEVER flag an issue for a file that is not in the PR diff. If a file is merely mentioned in markdown text, documentation, comments, or architecture diagrams (such as README.md or docs/), it is NOT part of the PR changes and MUST NOT be audited as source code.
+    3. DOCUMENTATION & NON-CODE PRS: If the pull request diff modifies ONLY documentation (e.g. `.md`, `.txt`, `.rst`, images, docs/), approve it if clear or comment only on documentation quality and secret leaks. DO NOT hallucinate runtime bugs, database bottlenecks, or event-loop starvation on backend files that are not touched by the PR.
+    4. Eliminate duplicate findings, theoretical noise, and false positives. Strictly verify findings against the diff: DO NOT flag hypothetical issues (e.g., do NOT claim unsafe YAML or command injection unless `yaml.load` or `shell=True` literally exists in the diff).
+    5. Formulate an executive 1-2 sentence summary of the pull request.
+    6. Compute objective health scores:
        - security_score (0-100)
        - performance_score (0-100)
        - confidence_score (0-100)
-    5. Render the final merge recommendation:
+    7. Render the final merge recommendation:
        - 'APPROVE': Clean PR, zero CRITICAL/HIGH findings, minor nits only.
-       - 'REQUEST_CHANGES': Contains at least one CRITICAL or HIGH severity security/performance flaw.
+       - 'REQUEST_CHANGES': Contains at least one CRITICAL or HIGH severity security/performance flaw in the modified lines.
        - 'COMMENT': Architectural suggestions or moderate improvements needed.
-    6. Draft a concise AGENT FIX PROMPT:
+    8. Draft a concise AGENT FIX PROMPT:
        - Separate each numbered step onto a new line (1. ... \n2. ... \n3. ...); never write all steps on a single unbroken line.
        - Clear target files and exact logic replacements.
-    7. Compile a 3-5 item testable VERIFICATION CHECKLIST (`- [ ]`).
-    8. Note 2-3 positive highlights.
+    9. Compile a 3-5 item testable VERIFICATION CHECKLIST (`- [ ]`).
+    10. Note 2-3 positive highlights.
   expected_output: >
     A concise, high-signal PullRequestReviewOutput structure adhering strictly to the schema.
   agent: tech_lead

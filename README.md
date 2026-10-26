@@ -1,0 +1,189 @@
+# ⚡ Hyperion · Autonomous AI Code Reviewer
+
+> **Production-grade multi-agent pull request code review engine powered by CrewAI, Google Gemini, and Groq.**  
+> Automatically audits security threats, algorithmic bottlenecks, and architectural health on every GitHub Pull Request.
+
+[![Live Service](https://img.shields.io/badge/Render-Live%20Service-success?logo=render&logoColor=white)](https://hyperion-u8vc.onrender.com/health)
+[![Python](https://img.shields.io/badge/Python-3.12-blue?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Docker](https://img.shields.io/badge/Docker-Ready-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+---
+
+## 🌐 Live Cloud Deployment
+
+| Service | Endpoint URL | Status Check |
+|---|---|---|
+| **Base URL** | `https://hyperion-u8vc.onrender.com/` | `GET /` |
+| **Health Check** | `https://hyperion-u8vc.onrender.com/health` | `GET /health` |
+| **Webhook Ingestion** | `https://hyperion-u8vc.onrender.com/webhook` | `POST /webhook` |
+
+---
+
+## 🚀 How to Use with Any GitHub Repository
+
+You can connect **any GitHub repository** (public or private) to `https://hyperion-u8vc.onrender.com` in under 2 minutes.
+
+### Step 1: Open GitHub Webhook Settings
+1. Navigate to your repository on GitHub (e.g. `https://github.com/your-org/your-repo`).
+2. Go to **Settings** ➔ **Webhooks** (in the left sidebar).
+3. Click the **Add webhook** button (confirm password/2FA if prompted).
+
+---
+
+### Step 2: Configure the Webhook
+
+Fill in the fields exactly as follows:
+
+| Field | Configuration | Notes |
+|---|---|---|
+| **Payload URL** | `https://hyperion-u8vc.onrender.com/webhook` | Must include `/webhook` path |
+| **Content type** | `application/json` | ⚠️ **Must be `application/json`** (not `form-urlencoded`) |
+| **Secret** | `YOUR_GITHUB_WEBHOOK_SECRET` | Must match the `GITHUB_WEBHOOK_SECRET` set on Render |
+| **SSL verification** | `Enable SSL verification` | Enabled by default (Render provides free SSL) |
+
+---
+
+### Step 3: Select Trigger Events
+1. Under **"Which events would you like to trigger this webhook?"**, select:
+   - 🔘 **Let me select individual events.**
+2. Check the box for:
+   - ✅ **Pull requests** *(Triggers on PR opened, synchronize/new push, reopened)*
+3. Ensure **Active** is checked.
+4. Click **Add webhook**.
+
+---
+
+### Step 4: Verify & See It in Action
+1. Open a new Pull Request in your repository (or push a commit to an existing PR).
+2. Within **1–2 seconds**, Hyperion posts an initial acknowledgement:
+   ```markdown
+   ## ⚡ Hyperion · AI Code Review
+   > ⏳ **Reviewing your changes...**
+   > 
+   > Running 3 automated audits on this pull request:
+   > - 🔒 Security — Checking for leaked secrets, vulnerabilities & injection risks
+   > - ⚡ Performance — Spotting slow queries, memory leaks & blocking calls
+   > - 🛠️ Code Health — Reviewing architecture, best practices & ready-to-use fixes
+   ```
+3. Once the multi-agent triad finishes synthesizing consensus (~15–30 seconds), the comment is **automatically updated in-place** with:
+   - Executive Summary & Health Scores (Security, Performance, Confidence)
+   - Actionable Findings with exact file paths & line numbers
+   - Production-grade code fix snippets
+   - A copy-pasteable **Turnkey Agent Fix Prompt** and verification checklist
+
+---
+
+## ⚙️ Environment Variables (Render Dashboard)
+
+To ensure Hyperion can authenticate incoming webhooks and post reviews back to GitHub, the following environment variables must be configured under **Render Dashboard ➔ Environment**:
+
+| Variable | Required | Description |
+|---|:---:|---|
+| `GITHUB_TOKEN` | **Yes** | Personal Access Token (classic or fine-grained) with `pull_requests:write` or `repo` permissions to post/edit comments. |
+| `GITHUB_WEBHOOK_SECRET` | **Yes** | Secret string used for HMAC-SHA256 signature verification. Must match the secret in your GitHub Webhook settings. |
+| `GEMINI_API_KEY` | **Yes** | Free API Key from [Google AI Studio](https://aistudio.google.com/) for running the multi-agent review crew. |
+| `GROQ_API_KEY` | Optional | Free API Key from [Groq Console](https://console.groq.com/) for high-speed synthesis. |
+| `MAX_CONCURRENT_REVIEWS` | Optional | Max simultaneous reviews (Default: `3`). Protects against LLM rate-limit exhaustion. |
+| `WEBHOOK_COOLDOWN_SECONDS` | Optional | Deduplication cooldown per PR (Default: `180`). Prevents redundant reviews on rapid push bursts. |
+
+> [!WARNING]
+> **SECURITY WARNING:** Ensure your `.env` file is added to your `.gitignore`. Never commit your `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, or AI API keys to version control.
+
+---
+
+## 🛡️ Enterprise Security & Architecture
+
+```mermaid
+flowchart TD
+    GH[GitHub Pull Request Event] -->|HTTPS POST| RENDER["Render Cloud Service\n(https://hyperion-u8vc.onrender.com)"]
+    RENDER -->|1. HMAC-SHA256 Auth| VAL{Valid Signature?}
+    VAL -- No --> REJ[401 / 403 Rejected]
+    VAL -- Yes --> DEDUP{Within 3-min Cooldown?}
+    DEDUP -- Yes --> SKP[200 Skipped: Cooldown Active]
+    DEDUP -- No --> INIT["Post Initial Comment\n('Reviewing your changes...')"]
+    
+    INIT --> CONCUR["Concurrency Control\n(asyncio.Semaphore(3) & Per-PR Lock)"]
+    CONCUR --> DIFF["Fetch PR Diff via Async HTTPS\n(PinningTransport SSRF Defense)"]
+    
+    DIFF --> CREW["CrewAI Multi-Agent Pipeline"]
+    subgraph Multi-Agent Review Triad
+        SEC[🔒 Security Auditor\nOWASP, SSRF, Auth, Secrets]
+        PERF[⚡ Performance Optimizer\nN+1 Queries, Event-Loop, Leaks]
+        LEAD[🏛️ Principal Architect\nSynthesis, Health Scores, Fix Prompt]
+        SEC --> LEAD
+        PERF --> LEAD
+    end
+    CREW --> Multi-Agent Review Triad
+    
+    LEAD --> EDIT["Edit Initial Comment In-Place\n(Comprehensive Markdown Report)"]
+    EDIT --> GH_COMM[GitHub PR Comments]
+```
+
+### Key Security Defenses:
+- **DNS-Pinning Transport:** Custom `PinningTransport` prevents Time-Of-Check to Time-Of-Use (TOCTOU) DNS rebinding and internal IP/cloud metadata SSRF attacks (`169.254.169.254`, loopbacks, private RFC-1918 subnets).
+- **Constant-Time Verification:** Uses `hmac.compare_digest` to prevent cryptographic timing attacks.
+- **In-Memory Cache & Resource Safety:** Bounded LRU cache (`@lru_cache(maxsize=1024)`) and bounded cooldown cache prevent Out-Of-Memory (OOM) resource exhaustion.
+- **Hardened Containerization:** Non-root execution (`appuser`), read-only source file permissions (`444`), and container root permissions (`555`).
+
+---
+
+## ⚡ 24/7 Keep-Warm Automation
+
+Render's free tier containers sleep after 15 minutes of inactivity. To eliminate cold starts (which could cause GitHub webhooks to time out), this repository includes an automated keep-alive workflow:
+
+- [`.github/workflows/keep_alive.yml`](.github/workflows/keep_alive.yml) runs a lightweight cron job every **5 minutes** to ping `GET /health`.
+- Keeps the container warm 24/7 with zero maintenance.
+
+To test the health endpoint manually:
+```bash
+curl -X 'GET' \
+  'https://hyperion-u8vc.onrender.com/health' \
+  -H 'accept: */*'
+```
+
+Expected response:
+```json
+{
+  "status": "healthy",
+  "webhook_secret_set": true,
+  "github_token_set": true,
+  "cooldown_seconds": 180,
+  "active_cooldowns_tracked": 0
+}
+```
+
+---
+
+## 💻 Local Development & Testing
+
+### 1. Clone & Setup Virtual Environment
+```bash
+git clone https://github.com/mannmavani1/ai-pr-reviewer.git
+cd ai-pr-reviewer
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 2. Configure Environment
+```bash
+cp .env.example .env
+# Fill in GITHUB_TOKEN, GITHUB_WEBHOOK_SECRET, and GEMINI_API_KEY
+```
+
+### 3. Run Test Suite
+```bash
+pytest tests/ -v
+```
+
+### 4. Run Server Locally
+```bash
+uvicorn src.pr_review_crew.webhook_server:app --host 0.0.0.0 --port 3001 --reload
+```
+
+---
+
+## 📄 License
+This project is licensed under the [MIT License](LICENSE).
