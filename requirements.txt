@@ -1,12 +1,16 @@
 # Core Web Service
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
+httpx>=0.28.0
 
 # Multi-Agent Orchestration & LLM
-crewai>=1.15.0
+crewai[google-genai,tools]>=1.15.0
 crewai-tools>=1.15.0
+google-genai>=1.0.0
+groq>=0.18.0
 pydantic>=2.10.0
 python-dotenv>=1.0.0
+PyYAML>=6.0.0
 
 # Git & GitHub Integrations
 PyGithub>=2.3.0
@@ -15,3 +19,4 @@ requests>=2.32.0
 
 # Testing & Quality
 pytest>=8.0.0
+

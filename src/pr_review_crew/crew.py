@@ -37,8 +37,8 @@ def get_performance_llm() -> LLM:
 
 
 def get_synthesis_llm() -> LLM:
-    """Returns the benchmark-approved 120B reasoning model for Synthesis & Fix Prompts."""
-    model = os.getenv("SYNTH_AGENT_MODEL", "groq/openai/gpt-oss-120b")
+    """Returns the model for Synthesis & Fix Prompts."""
+    model = os.getenv("SYNTH_AGENT_MODEL", "gemini/gemini-3.1-flash-lite")
     if "groq" in model:
         api_key = os.getenv("GROQ_API_KEY")
         kwargs = {
