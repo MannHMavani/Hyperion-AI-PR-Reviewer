@@ -1,0 +1,79 @@
+security_audit_task:
+  description: >
+    Conduct a rigorous security audit of the pull request changes provided below:
+    
+    ```diff
+    {diff_content}
+    ```
+    
+    Analyze all added and modified lines. Specifically evaluate:
+    1. Injection risks (SQL, Command, LDAP, Template).
+    2. Authentication and Authorization flaws (IDOR, BOLA, privilege escalation).
+    3. Insecure Deserialization (pickle, unsafe yaml, unvalidated object streams).
+    4. Concurrency hazards (Race conditions, TOCTOU, double spending, lack of atomic locks).
+    5. SSRF vectors (DNS rebinding, AWS metadata 169.254.169.254, private IP ranges, open redirects).
+    6. Cryptographic and Token weaknesses (JWT 'none' algorithm, weak secrets, broken signature verification).
+    7. Path traversal and Zip Slip archive extraction flaws.
+    
+    For every finding, provide:
+    - Flaw title and exact severity (CRITICAL, HIGH, MEDIUM, LOW)
+    - Affected file and line number
+    - Technical exploit mechanism and root cause
+    - Production-grade refactored code snippet that completely resolves the issue
+  expected_output: >
+    Comprehensive security audit listing all identified vulnerabilities with exploit mechanics,
+    severity classifications, line citations, and secure replacement code.
+  agent: security_auditor
+
+performance_audit_task:
+  description: >
+    Conduct an in-depth algorithmic and database performance audit of the pull request changes:
+    
+    ```diff
+    {diff_content}
+    ```
+    
+    Analyze all changed code for:
+    1. Multi-tier database query cascades (N+1, N+3 query explosions, missing batching/eager loading).
+    2. Missing database indexes on filtered foreign keys causing full table scans.
+    3. Async event-loop starvation (blocking synchronous requests.get, time.sleep, or CPU-heavy loops inside async def).
+    4. Unbounded in-memory collections and caches (@lru_cache(maxsize=None), unhashed dictionary arguments).
+    5. Memory leaks (uncleaned callbacks, circular reference listeners, unclosed streams or sockets).
+    6. Inefficient Big-O time and space complexity ($O(n^2)$ nested iterations, cartesian joins).
+    
+    For each issue:
+    - Detail the exact bottleneck and operational degradation under high throughput
+    - Affected file and line numbers
+    - Complete, optimized Python replacement code implementing batching, caching, or async I/O
+  expected_output: >
+    Thorough performance evaluation detailing bottlenecks, complexity analysis, and
+    high-throughput refactored code blocks.
+  agent: performance_optimizer
+
+synthesis_task:
+  description: >
+    Review and synthesize the outputs from both the Security Auditor and Performance Optimizer.
+    
+    Your objectives:
+    1. Arbitrate conflicting severity ratings, eliminate duplicate findings, and filter false positives.
+    2. Formulate an executive 2-3 sentence summary of the pull request and its overall engineering health.
+    3. Compute objective health scores:
+       - security_score (0-100)
+       - performance_score (0-100)
+       - confidence_score (0-100)
+    4. Render the final merge recommendation:
+       - 'APPROVE': Clean PR, zero CRITICAL/HIGH findings, minor nits only.
+       - 'REQUEST_CHANGES': Contains at least one CRITICAL or HIGH severity security/performance flaw.
+       - 'COMMENT': Architectural suggestions or moderate improvements needed.
+    5. Draft an actionable AGENT FIX PROMPT:
+       - Direct, numbered instructions formatted for an autonomous AI coding agent (e.g. Antigravity, Cursor)
+       - Target files and functions clearly indicated
+       - Required logic changes clearly specified
+    6. Compile a testable VERIFICATION CHECKLIST with markdown checkbox items (`- [ ]`).
+    7. Note positive highlights and good practices demonstrated in the PR.
+  expected_output: >
+    A fully populated PullRequestReviewOutput Pydantic structure adhering strictly to the schema.
+  agent: tech_lead
+  context:
+    - security_audit_task
+    - performance_audit_task

@@ -1,0 +1,71 @@
+"""
+Pydantic v2 Schemas for PR Review Crew
+Defines structured data contracts between agents, tools, and the final output payload.
+"""
+
+from typing import List, Optional, Literal
+from pydantic import BaseModel, Field
+
+
+class CodeIssue(BaseModel):
+    file_path: str = Field(description="Relative path of the affected file")
+    line_number: Optional[int] = Field(None, description="Line number where issue originates")
+    category: Literal["SECURITY", "PERFORMANCE", "LOGIC", "ARCHITECTURE", "MAINTAINABILITY"] = Field(
+        description="Issue domain classification"
+    )
+    severity: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"] = Field(
+        description="Severity level of the issue"
+    )
+    title: str = Field(description="Short, descriptive title of the flaw")
+    exploit_or_impact: str = Field(
+        description="Technical root cause, exploit vector, or runtime failure mode"
+    )
+    suggested_fix: str = Field(
+        description="Production-ready, copy-pasteable refactored code replacement"
+    )
+
+
+class AgentFixPrompt(BaseModel):
+    target_files: List[str] = Field(
+        default_factory=list,
+        description="List of file paths and functions that need modification"
+    )
+    prompt_instructions: str = Field(
+        description="Numbered, turnkey instructions specifically formatted for an automated AI coding agent"
+    )
+    verification_checklist: List[str] = Field(
+        default_factory=list,
+        description="Concrete, testable verification steps with pass/fail criteria"
+    )
+
+
+class PullRequestReviewOutput(BaseModel):
+    pr_summary: str = Field(
+        description="2-3 sentence executive summary explaining what the PR changes and key findings"
+    )
+    merge_recommendation: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"] = Field(
+        description="Final merge recommendation verdict"
+    )
+    confidence_score: int = Field(
+        ge=0, le=100,
+        description="Confidence score in the evaluation from 0 to 100"
+    )
+    security_score: int = Field(
+        ge=0, le=100,
+        description="Security health score from 0 (compromised) to 100 (rock-solid)"
+    )
+    performance_score: int = Field(
+        ge=0, le=100,
+        description="Performance health score from 0 (severe bottleneck) to 100 (optimal)"
+    )
+    issues: List[CodeIssue] = Field(
+        default_factory=list,
+        description="List of detected security, performance, or logic issues"
+    )
+    agent_fix_prompt: AgentFixPrompt = Field(
+        description="Turnkey prompt for an automated agent to patch all detected issues"
+    )
+    positive_highlights: List[str] = Field(
+        default_factory=list,
+        description="Positive engineering practices observed in the PR diff"
+    )
