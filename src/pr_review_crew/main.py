@@ -52,10 +52,15 @@ def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: st
             lines.append(f"<summary><b>{idx}. [{issue.severity}] {issue.title}</b> — <code>{issue.file_path}{line_cite}</code></summary>")
             lines.append("")
             lines.append(f"- **Impact:** {issue.exploit_or_impact}")
-            lines.append("- **Suggested Fix:**")
-            lines.append("```suggestion")
-            lines.append(issue.suggested_fix.strip())
-            lines.append("```")
+            clean_fix = issue.suggested_fix.strip()
+            if "```" in clean_fix:
+                # Suggested fix is already formatted with markdown/code blocks
+                lines.append(clean_fix)
+            else:
+                # Raw code snippet - wrap cleanly in python code block
+                lines.append("```python")
+                lines.append(clean_fix)
+                lines.append("```")
             lines.append("</details>")
             lines.append("")
 

@@ -53,8 +53,13 @@ import asyncio
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 COOLDOWN_SECONDS = int(os.getenv("WEBHOOK_COOLDOWN_SECONDS", "180"))  # 3-minute cooldown default
 MAX_BODY_SIZE = 1024 * 1024  # 1 MiB payload limit to prevent memory exhaustion DoS
+MAX_CONCURRENT_REVIEWS = int(os.getenv("MAX_CONCURRENT_REVIEWS", "3"))  # Bounded concurrency
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
+
+# Concurrency semaphore to prevent thread exhaustion and LLM rate-limit bans
+_review_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REVIEWS)
+
 
 # Strict repository pattern to prevent SSRF and path traversal
 REPO_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
@@ -344,10 +349,14 @@ async def github_webhook(
     # Update cooldown timestamp
     _pr_cooldown_cache[cache_key] = current_time
 
-    # 8. Queue async review task using asyncio.to_thread and return 202 Accepted immediately (<100ms)
+    # 8. Queue async review task using asyncio.to_thread bounded by semaphore (<100ms response)
     async def async_review_dispatcher(repo: str, pr: int, title: str) -> None:
-        """Executes synchronous crew pipeline in a dedicated worker thread to keep event loop responsive."""
-        await asyncio.to_thread(process_pr_review_job, repo, pr, title)
+        """Executes synchronous crew pipeline in a dedicated worker thread bounded by concurrency semaphore."""
+        async with _review_semaphore:
+            try:
+                await asyncio.to_thread(process_pr_review_job, repo, pr, title)
+            except Exception as exc:
+                logger.exception(f"Background review failed for {repo} PR #{pr}: {exc}")
 
     background_tasks.add_task(async_review_dispatcher, repo_name, pr_number, pr_title)
     logger.info(f"Queued background review job for {repo_name} PR #{pr_number}")
