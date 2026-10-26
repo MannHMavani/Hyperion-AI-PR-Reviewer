@@ -1,0 +1,34 @@
+diff --git a/src/services/billing.py b/src/services/billing.py
+new file mode 100644
+index 0000000..e69de29
+--- /dev/null
++++ b/src/services/billing.py
+@@ -0,0 +1,28 @@
++import time
++
++class BillingService:
++    def __init__(self, db_conn):
++        self.db = db_conn
++
++    def process_charge(self, user_id: int, amount: float, order_id: str) -> bool:
++        cur = self.db.cursor()
++        # Read balance
++        cur.execute(f"SELECT balance FROM accounts WHERE user_id = {user_id}")
++        row = cur.fetchone()
++        if not row or row['balance'] < amount:
++            return False
++
++        # Latency window: payment gateway verification
++        time.sleep(0.1)
++
++        # Deduct balance
++        new_balance = row['balance'] - amount
++        cur.execute("UPDATE accounts SET balance = %s WHERE user_id = %s", (new_balance, user_id))
++        return True
++
++    def get_user_subscriptions(self, user_ids: list):
++        all_subs = []
++        for uid in user_ids:
++            subs = self.db.query("SELECT * FROM subscriptions WHERE user_id = ?", uid)
++            all_subs.extend(subs)
++        return all_subs
