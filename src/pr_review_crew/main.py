@@ -6,9 +6,15 @@ Supports reviewing GitHub Pull Requests, local git branches, or direct diff file
 import os
 import sys
 import argparse
-from dotenv import load_dotenv
+from pathlib import Path
 
-load_dotenv()
+# Ensure project root is in sys.path regardless of working directory
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from dotenv import load_dotenv
+load_dotenv(PROJECT_ROOT / ".env")
 
 from src.pr_review_crew.crew import PRReviewCrew
 from src.pr_review_crew.tools.github_diff_tool import GitHubPRDiffTool, PostGitHubCommentTool
@@ -102,7 +108,14 @@ def run():
     parser.add_argument("--base", type=str, default="main", help="Base branch for local diff (default: 'main')")
     parser.add_argument("--diff-file", type=str, help="Path to a raw git diff file to review")
     parser.add_argument("--post-comment", action="store_true", help="Post review comment directly to GitHub PR")
+    parser.add_argument("--server", action="store_true", help="Start the FastAPI GitHub webhook receiver server")
     args = parser.parse_args()
+
+    # Option 0: Start Webhook Server
+    if args.server:
+        from src.pr_review_crew.webhook_server import start_server
+        start_server()
+        return
 
     diff_content = ""
     pr_identifier = "Review"
@@ -138,9 +151,10 @@ def run():
             diff_content = f.read()
 
     else:
-        print("❌ Error: Must specify either (--repo and --pr), --local, or --diff-file.")
+        print("❌ Error: Must specify either --server, (--repo and --pr), --local, or --diff-file.")
         parser.print_help()
         sys.exit(1)
+
 
     print(f"\n🚀 Launching PR Review Crew on {pr_identifier}...")
     print(f"   • Security Auditor: {os.getenv('SECURITY_AGENT_MODEL', 'gemini/gemini-3.1-flash-lite')}")
