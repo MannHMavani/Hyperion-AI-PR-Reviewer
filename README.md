@@ -88,6 +88,9 @@ To ensure Hyperion can authenticate incoming webhooks and post reviews back to G
 | `MAX_CONCURRENT_REVIEWS` | Optional | Max simultaneous reviews (Default: `3`). Protects against LLM rate-limit exhaustion. |
 | `WEBHOOK_COOLDOWN_SECONDS` | Optional | Deduplication cooldown per PR (Default: `180`). Prevents redundant reviews on rapid push bursts. |
 
+> [!WARNING]
+> **SECURITY WARNING:** Ensure your `.env` file is added to your `.gitignore`. Never commit your `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, or AI API keys to version control.
+
 ---
 
 ## 🛡️ Enterprise Security & Architecture

@@ -56,7 +56,7 @@ async def fetch_github_pr_diff_async(repo_name: str, pr_number: int) -> str:
         )
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             meta_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
             meta_resp = await client.get(meta_url, headers=_get_github_headers(github_token))
             if meta_resp.status_code != 200:
@@ -115,7 +115,7 @@ async def post_or_edit_github_comment_async(
         return "Error: GITHUB_TOKEN environment variable is not set."
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             if comment_id:
                 url = f"https://api.github.com/repos/{repo_name}/issues/comments/{comment_id}"
                 resp = await client.patch(
@@ -163,7 +163,7 @@ async def post_initial_review_comment_async(repo_name: str, pr_number: int) -> O
         "> ⏱️ *Hang tight! This comment will update automatically once the review is ready.*"
     )
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
             url = f"https://api.github.com/repos/{repo_name}/issues/{pr_number}/comments"
             resp = await client.post(
                 url,
