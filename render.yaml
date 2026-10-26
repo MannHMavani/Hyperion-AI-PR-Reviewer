@@ -5,7 +5,7 @@
 
 services:
   - type: web
-    name: ai-pr-reviewer
+    name: hyperion
     runtime: docker
     plan: free
     region: oregon
