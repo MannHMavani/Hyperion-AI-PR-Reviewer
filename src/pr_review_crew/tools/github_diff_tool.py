@@ -152,7 +152,7 @@ async def post_initial_review_comment_async(repo_name: str, pr_number: int) -> O
         return None
 
     initial_body = (
-        "## ⚡ Hyperion · AI Code Review\n\n"
+        "## ⚡ Hyperion Code Review\n\n"
         "> ⏳ **Reviewing your changes...**\n"
         ">\n"
         "> Running 3 automated audits on this pull request:\n"
