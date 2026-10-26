@@ -273,3 +273,27 @@ def test_bounded_ttl_cache_eviction():
     assert cache.get("pr#1") == 0.0
     assert cache.get("pr#4") > 0.0
 
+
+def test_webhook_invalid_repo_name_rejected():
+    """Malformed or SSRF-probing repository names must be rejected with 400 Bad Request."""
+    invalid_payload = {
+        "action": "opened",
+        "repository": {"full_name": "http://169.254.169.254/evil"},
+        "pull_request": {"number": 1, "title": "SSRF test"},
+    }
+    body = json.dumps(invalid_payload).encode("utf-8")
+    sig = generate_signature(body)
+
+    response = client.post(
+        "/webhook",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": sig,
+        },
+    )
+    assert response.status_code == 400
+    assert "Invalid repository identifier" in response.json()["detail"]
+
+

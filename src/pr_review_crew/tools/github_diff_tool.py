@@ -1,6 +1,7 @@
 """
-GitHub Diff & Comment Tools for PR Review Crew
-Uses PyGithub to fetch PR diffs, changed files metadata, and post structured review comments.
+GitHub Diff & Comment Tools for PR Review Crew.
+Uses the PyGithub REST SDK with strict 15s timeouts to fetch diffs and post review comments.
+Security Note: Strictly operates via HTTPS APIs; never invokes raw subprocess commands or shell=True.
 """
 
 import os

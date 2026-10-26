@@ -45,6 +45,10 @@ app = FastAPI(
     version="1.0.0",
 )
 
+from collections import OrderedDict
+import re
+import asyncio
+
 # Configuration settings
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 COOLDOWN_SECONDS = int(os.getenv("WEBHOOK_COOLDOWN_SECONDS", "180"))  # 3-minute cooldown default
@@ -52,35 +56,52 @@ MAX_BODY_SIZE = 1024 * 1024  # 1 MiB payload limit to prevent memory exhaustion 
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 
+# Strict repository pattern to prevent SSRF and path traversal
+REPO_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
+
+
+def validate_repo_name(repo_name: str) -> bool:
+    """Validates that repository matches GitHub's 'owner/repo' format."""
+    return bool(repo_name and REPO_NAME_PATTERN.match(repo_name))
+
 
 class BoundedTTLCache:
     """
-    Thread-safe, bounded in-memory cache with automatic TTL expiration.
-    Enforces maxsize to prevent unbounded memory growth and memory leak / OOM attacks.
+    O(1) bounded in-memory cache with chronological TTL expiration using OrderedDict.
+    Enforces maxsize and instant O(1) eviction of the oldest entries, avoiding O(N) dict scans.
     """
     def __init__(self, maxsize: int = 1000, ttl: int = 180):
         self.maxsize = maxsize
         self.ttl = ttl
-        self._cache: Dict[str, float] = {}
+        self._cache: OrderedDict[str, float] = OrderedDict()
 
     def _evict_expired(self, current_time: float) -> None:
-        expired = [k for k, ts in self._cache.items() if current_time - ts >= self.ttl]
-        for k in expired:
-            del self._cache[k]
+        """Evicts expired entries in chronological O(1) order from the front of OrderedDict."""
+        while self._cache:
+            oldest_key, oldest_ts = next(iter(self._cache.items()))
+            if current_time - oldest_ts >= self.ttl:
+                self._cache.pop(oldest_key)
+            else:
+                break
 
     def get(self, key: str, default: float = 0.0) -> float:
         now = time.time()
         self._evict_expired(now)
-        return self._cache.get(key, default)
+        if key in self._cache:
+            ts = self._cache[key]
+            if now - ts < self.ttl:
+                return ts
+            del self._cache[key]
+        return default
 
     def set(self, key: str, value: Optional[float] = None) -> None:
         now = time.time()
-        self._evict_expired(now)
-        if len(self._cache) >= self.maxsize:
-            # Evict oldest entry
-            oldest_key = next(iter(self._cache))
-            del self._cache[oldest_key]
-        self._cache[key] = value if value is not None else now
+        val = value if value is not None else now
+        if key in self._cache:
+            del self._cache[key]
+        elif len(self._cache) >= self.maxsize:
+            self._cache.popitem(last=False)  # O(1) eviction of the oldest entry
+        self._cache[key] = val
 
     def __getitem__(self, key: str) -> float:
         return self._cache[key]
@@ -98,6 +119,7 @@ class BoundedTTLCache:
 
 # Bounded in-memory cooldown cache (max 1000 PRs, 3-minute TTL)
 _pr_cooldown_cache = BoundedTTLCache(maxsize=1000, ttl=COOLDOWN_SECONDS)
+
 
 
 
@@ -285,6 +307,14 @@ async def github_webhook(
             detail="Payload missing repository full_name or pull_request number.",
         )
 
+    # 5.1 Strict Repository Identifier Validation (Prevent SSRF / Path Traversal)
+    if not validate_repo_name(repo_name):
+        logger.warning(f"Rejected payload: invalid repository format '{repo_name}'.")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid repository identifier '{repo_name}'. Expected 'owner/repo' format.",
+        )
+
     # 6. Anti-loop protection: ignore PR updates from bot accounts if applicable
     if sender_login.endswith("[bot]"):
         logger.info(f"Skipping PR #{pr_number} action '{action}' triggered by bot '{sender_login}'.")
@@ -314,8 +344,12 @@ async def github_webhook(
     # Update cooldown timestamp
     _pr_cooldown_cache[cache_key] = current_time
 
-    # 8. Queue async review task and return 202 Accepted immediately (<100ms)
-    background_tasks.add_task(process_pr_review_job, repo_name, pr_number, pr_title)
+    # 8. Queue async review task using asyncio.to_thread and return 202 Accepted immediately (<100ms)
+    async def async_review_dispatcher(repo: str, pr: int, title: str) -> None:
+        """Executes synchronous crew pipeline in a dedicated worker thread to keep event loop responsive."""
+        await asyncio.to_thread(process_pr_review_job, repo, pr, title)
+
+    background_tasks.add_task(async_review_dispatcher, repo_name, pr_number, pr_title)
     logger.info(f"Queued background review job for {repo_name} PR #{pr_number}")
 
     return {
