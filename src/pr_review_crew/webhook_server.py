@@ -45,11 +45,23 @@ logging.basicConfig(
 )
 logger = logging.getLogger("pr_review_webhook")
 
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    from src.pr_review_crew.auth.github_app import set_server_event_loop
+    set_server_event_loop(asyncio.get_running_loop())
+    logger.info("Registered main server event loop for threadsafe token execution.")
+    yield
+
+
 # Initialize FastAPI application
 app = FastAPI(
     title="Automated PR Review Crew Webhook Service",
     description="Production-grade webhook receiver for automated PR code reviews using CrewAI.",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 from collections import OrderedDict

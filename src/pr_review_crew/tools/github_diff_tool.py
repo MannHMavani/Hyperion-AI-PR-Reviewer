@@ -62,7 +62,7 @@ async def fetch_github_pr_diff_async(repo_name: str, pr_number: int, auth_token:
         )
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
             meta_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
             meta_resp = await client.get(meta_url, headers=_get_github_headers(github_token))
             if meta_resp.status_code != 200:
@@ -122,7 +122,7 @@ async def post_or_edit_github_comment_async(
         return "Error: Neither GitHub App token nor GITHUB_TOKEN is available."
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
             if comment_id:
                 url = f"https://api.github.com/repos/{repo_name}/issues/comments/{comment_id}"
                 resp = await client.patch(
@@ -174,7 +174,7 @@ async def post_initial_review_comment_async(
         "> ⏱️ *Hang tight! This comment will update automatically once the review is ready.*"
     )
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
             url = f"https://api.github.com/repos/{repo_name}/issues/{pr_number}/comments"
             resp = await client.post(
                 url,
@@ -331,7 +331,7 @@ async def get_pr_details_async(repo_name: str, pr_number: int, auth_token: Optio
         return None
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
             url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
             resp = await client.get(url, headers=_get_github_headers(github_token))
             if resp.status_code == 200:
@@ -383,7 +383,7 @@ async def submit_github_pr_review_async(
         payload["comments"] = comments
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
             url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews"
             resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
             if resp.status_code in (200, 201):
@@ -440,7 +440,7 @@ async def get_file_content_and_sha_async(
         return None
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
             url = f"https://api.github.com/repos/{repo_name}/contents/{file_path}?ref={ref}"
             resp = await client.get(url, headers=_get_github_headers(github_token))
             if resp.status_code == 200:
@@ -492,7 +492,7 @@ async def commit_file_to_branch_async(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
             url = f"https://api.github.com/repos/{repo_name}/contents/{file_path}"
             resp = await client.put(url, headers=_get_github_headers(github_token), json=payload)
             if resp.status_code in (200, 201):
