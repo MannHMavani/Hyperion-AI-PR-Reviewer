@@ -58,8 +58,22 @@ MAX_CONCURRENT_REVIEWS = int(os.getenv("MAX_CONCURRENT_REVIEWS", "3"))  # Bounde
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 
-# Concurrency semaphore and dedicated bounded thread pool to prevent thread exhaustion
-_review_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REVIEWS)
+# Concurrency controls:
+# 1. Global asyncio.Semaphore(3) to limit concurrent CrewAI executions
+_global_review_semaphore = asyncio.Semaphore(3)
+_review_semaphore = _global_review_semaphore  # backward-compatible alias
+
+# 2. Dictionary-based Lock to serialize processing per PR
+_pr_locks: Dict[str, asyncio.Lock] = {}
+
+
+def get_pr_lock(pr_key: str) -> asyncio.Lock:
+    """Retrieves or creates a dedicated asyncio.Lock for the specified PR identifier."""
+    if pr_key not in _pr_locks:
+        _pr_locks[pr_key] = asyncio.Lock()
+    return _pr_locks[pr_key]
+
+
 _review_executor = ThreadPoolExecutor(
     max_workers=MAX_CONCURRENT_REVIEWS,
     thread_name_prefix="pr_review_worker",
@@ -397,13 +411,17 @@ async def github_webhook(
 
     # 8. Queue async review task in dedicated bounded ThreadPoolExecutor (<100ms response)
     async def async_review_dispatcher(repo: str, pr: int, title: str) -> None:
-        """Executes synchronous crew pipeline in dedicated bounded thread pool to prevent thread exhaustion."""
-        loop = asyncio.get_running_loop()
-        async with _review_semaphore:
-            try:
-                await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
-            except Exception as exc:
-                logger.exception(f"Background review failed for {repo} PR #{pr}: {exc}")
+        """Executes review pipeline: serialized per PR using dictionary-based Lock and bounded by Semaphore(3)."""
+        pr_key = f"{repo}#{pr}"
+        pr_lock = get_pr_lock(pr_key)
+
+        async with pr_lock:
+            async with _global_review_semaphore:
+                loop = asyncio.get_running_loop()
+                try:
+                    await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
+                except Exception as exc:
+                    logger.exception(f"Background review failed for {repo} PR #{pr}: {exc}")
 
     background_tasks.add_task(async_review_dispatcher, repo_name, pr_number, pr_title)
     logger.info(f"Queued background review job for {repo_name} PR #{pr_number}")

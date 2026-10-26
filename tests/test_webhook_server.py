@@ -297,3 +297,21 @@ def test_webhook_invalid_repo_name_rejected():
     assert "Invalid repository identifier" in response.json()["detail"]
 
 
+@pytest.mark.anyio
+async def test_pr_lock_and_concurrency_semaphore():
+    """Verify dictionary-based lock serializes processing per PR and semaphore limits concurrent execution."""
+    from src.pr_review_crew.webhook_server import get_pr_lock, _global_review_semaphore
+
+    lock1 = get_pr_lock("octocat/Hello-World#42")
+    lock2 = get_pr_lock("octocat/Hello-World#42")
+    lock3 = get_pr_lock("octocat/Hello-World#99")
+
+    # Lock identity: same PR gets the exact same Lock object
+    assert lock1 is lock2
+    assert lock1 is not lock3
+
+    # Semaphore limit: initialized with 3
+    assert _global_review_semaphore._value == 3
+
+
+

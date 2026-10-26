@@ -134,17 +134,17 @@ def test_is_safe_repository_url():
     assert is_safe_repository_url(None) is False
 
 
-def test_ssrf_protected_transport():
-    """Verify custom SSRFProtectedTransport blocks loopback and private IPs."""
+def test_pinning_transport():
+    """Verify PinningTransport forces connection to resolved IP and blocks loopback and private IPs."""
     import httpx
-    from src.pr_review_crew.crew import SSRFProtectedTransport
+    from src.pr_review_crew.crew import PinningTransport
 
-    client = httpx.Client(transport=SSRFProtectedTransport())
-    with pytest.raises(httpx.RequestError) as exc_info:
+    client = httpx.Client(transport=PinningTransport())
+    with pytest.raises(httpx.ConnectError) as exc_info:
         client.get("http://127.0.0.1:8000")
     assert "SSRF blocked" in str(exc_info.value)
 
-    with pytest.raises(httpx.RequestError) as exc_info2:
+    with pytest.raises(httpx.ConnectError) as exc_info2:
         client.get("http://169.254.169.254/latest/meta-data")
     assert "SSRF blocked" in str(exc_info2.value)
 
@@ -155,5 +155,5 @@ if __name__ == "__main__":
     test_github_diff_tool_without_token()
     test_crew_instantiation_and_yaml_loading()
     test_is_safe_repository_url()
-    test_ssrf_protected_transport()
+    test_pinning_transport()
 
