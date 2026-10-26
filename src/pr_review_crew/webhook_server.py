@@ -33,6 +33,7 @@ from src.pr_review_crew.tools.github_diff_tool import (
     build_inline_comments,
     parse_valid_diff_lines,
 )
+from src.pr_review_crew.auth.github_app import app_auth_manager
 from src.pr_review_crew.schemas import PullRequestReviewOutput
 from src.pr_review_crew.main import format_markdown_review
 
@@ -210,17 +211,22 @@ async def run_crew_kickoff_in_executor(crew_instance: Any, inputs: dict) -> Any:
     return await loop.run_in_executor(_review_executor, crew_instance.kickoff, inputs)
 
 
-def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None:
+def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, installation_id: Optional[int] = None) -> None:
     """
     Background worker task:
-    1. Posts an initial 'review in progress' comment to the PR.
-    2. Fetches PR unified diff via PyGithub.
-    3. Runs the multi-agent PRReviewCrew pipeline.
-    4. Formats Pydantic review output into GitHub Markdown.
-    5. Edits the initial comment in-place with the comprehensive review.
+    1. Resolves GitHub App installation token (or falls back to GITHUB_TOKEN).
+    2. Posts an initial 'review in progress' comment to the PR.
+    3. Fetches PR unified diff via non-blocking httpx.AsyncClient.
+    4. Runs the multi-agent PRReviewCrew pipeline.
+    5. Formats Pydantic review output into GitHub Markdown.
+    6. Edits the initial comment in-place with the comprehensive review.
     """
-    logger.info(f"▶️ Starting automated review job for {repo_name} PR #{pr_number}: '{pr_title}'")
-    comment_tool = PostGitHubCommentTool()
+    auth_token = app_auth_manager.get_active_token(installation_id)
+    logger.info(
+        f"▶️ Starting automated review job for {repo_name} PR #{pr_number}: '{pr_title}' "
+        f"(App Mode: {bool(installation_id)})"
+    )
+    comment_tool = PostGitHubCommentTool(auth_token=auth_token)
     comment_id = comment_tool.post_initial_review_comment(repo_name, pr_number)
     if comment_id and isinstance(comment_id, int):
         logger.info(f"Posted initial in-progress comment (ID: {comment_id}) on {repo_name} PR #{pr_number}")
@@ -229,7 +235,7 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
 
     try:
         # Step 1: Fetch PR unified diff
-        diff_tool = GitHubPRDiffTool()
+        diff_tool = GitHubPRDiffTool(auth_token=auth_token)
         diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
 
         if not diff_content or diff_content.startswith("Error"):
@@ -359,11 +365,12 @@ def generate_patched_file_content(file_path: str, original_content: str, issues:
     return patched
 
 
-def process_explain_job(repo_name: str, pr_number: int, query: str, requester: str) -> None:
+def process_explain_job(repo_name: str, pr_number: int, query: str, requester: str, installation_id: Optional[int] = None) -> None:
     """Answers developer questions about the PR review findings using LLM."""
+    auth_token = app_auth_manager.get_active_token(installation_id)
     logger.info(f"💡 Processing @hyperion explain for {repo_name} PR #{pr_number} by @{requester}: '{query}'")
-    comment_tool = PostGitHubCommentTool()
-    diff_tool = GitHubPRDiffTool()
+    comment_tool = PostGitHubCommentTool(auth_token=auth_token)
+    diff_tool = GitHubPRDiffTool(auth_token=auth_token)
     diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
 
     prompt = (
@@ -391,13 +398,14 @@ def process_explain_job(repo_name: str, pr_number: int, query: str, requester: s
         logger.exception(f"Failed to generate explanation for {repo_name} PR #{pr_number}: {exc}")
 
 
-def process_autofix_job(repo_name: str, pr_number: int, requester: str) -> None:
+def process_autofix_job(repo_name: str, pr_number: int, requester: str, installation_id: Optional[int] = None) -> None:
     """
     Applies recommended code fixes directly to the PR's current feature branch (head.ref).
     Does NOT open a new PR. Commits directly to the existing PR branch.
     """
+    auth_token = app_auth_manager.get_active_token(installation_id)
     logger.info(f"🛠️ Starting Auto-Fix job for {repo_name} PR #{pr_number} requested by @{requester}")
-    comment_tool = PostGitHubCommentTool()
+    comment_tool = PostGitHubCommentTool(auth_token=auth_token)
 
     # 1. Fetch PR details (branch name, repo)
     pr_details = comment_tool.get_pr_details(repo_name, pr_number)
@@ -426,7 +434,7 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str) -> None:
 
     try:
         # 4. Fetch PR diff & run review crew to discover findings
-        diff_tool = GitHubPRDiffTool()
+        diff_tool = GitHubPRDiffTool(auth_token=auth_token)
         diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
         crew_runner = PRReviewCrew()
         crew_result = crew_runner.crew().kickoff(inputs={"diff_content": diff_content})
@@ -524,10 +532,12 @@ async def health_check():
     """Returns runtime health status and configuration readiness."""
     secret_configured = bool(os.getenv("GITHUB_WEBHOOK_SECRET"))
     token_configured = bool(os.getenv("GITHUB_TOKEN"))
+    app_configured = app_auth_manager.is_configured
     return {
-        "status": "healthy" if (secret_configured and token_configured) else "degraded",
+        "status": "healthy" if (secret_configured and (token_configured or app_configured)) else "degraded",
         "webhook_secret_set": secret_configured,
         "github_token_set": token_configured,
+        "github_app_configured": app_configured,
         "cooldown_seconds": COOLDOWN_SECONDS,
         "active_cooldowns_tracked": len(_pr_cooldown_cache),
     }
@@ -579,6 +589,39 @@ async def github_webhook(
         logger.info("Received GitHub ping event. Webhook connection confirmed.")
         return JSONResponse(status_code=status.HTTP_200_OK, content={"message": "Pong! Webhook configured successfully."})
 
+    # 2.0 Handle GitHub App lifecycle events
+    if x_github_event in ("installation", "installation_repositories"):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        action = payload.get("action")
+        inst = payload.get("installation", {})
+        inst_id = inst.get("id")
+        account = inst.get("account", {}).get("login", "unknown")
+
+        if x_github_event == "installation":
+            if action == "deleted" and inst_id:
+                app_auth_manager.invalidate_installation_token(inst_id)
+                logger.info(f"GitHub App uninstalled by @{account} (Installation ID: {inst_id}). Evicted cached token.")
+            else:
+                logger.info(f"GitHub App installation event '{action}' from @{account} (Installation ID: {inst_id})")
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"status": "handled", "event": "installation", "action": action, "installation_id": inst_id},
+            )
+        elif x_github_event == "installation_repositories":
+            repos_added = [r.get("full_name") for r in payload.get("repositories_added", [])]
+            repos_removed = [r.get("full_name") for r in payload.get("repositories_removed", [])]
+            logger.info(
+                f"GitHub App installation repositories updated for @{account} (ID: {inst_id}): "
+                f"added={repos_added}, removed={repos_removed}"
+            )
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"status": "handled", "event": "installation_repositories", "action": action},
+            )
+
     # 2.1 Handle 'issue_comment' event for @hyperion commands
     if x_github_event == "issue_comment":
         try:
@@ -610,6 +653,8 @@ async def github_webhook(
         sender_info = payload.get("sender", {})
         sender_login = sender_info.get("login", "")
         author_association = comment_data.get("author_association", "")
+        installation_data = payload.get("installation", {})
+        installation_id = installation_data.get("id") if isinstance(installation_data, dict) else None
 
         # Anti-loop: ignore bot comments
         if sender_login.endswith("[bot]"):
@@ -638,12 +683,16 @@ async def github_webhook(
         # 1. @hyperion apply-fixes
         if re.search(r"@hyperion\s+apply-fixes\b", comment_body, re.I):
             logger.info(f"Received '@hyperion apply-fixes' command from {sender_login} on {repo_name} PR #{pr_number}")
-            background_tasks.add_task(process_autofix_job, repo_name, pr_number, sender_login)
+            if installation_id is not None:
+                background_tasks.add_task(process_autofix_job, repo_name, pr_number, sender_login, installation_id)
+            else:
+                background_tasks.add_task(process_autofix_job, repo_name, pr_number, sender_login)
             return {
                 "status": "accepted",
                 "command": "apply-fixes",
                 "repository": repo_name,
                 "pr_number": pr_number,
+                "installation_id": installation_id,
                 "message": f"Auto-fix job queued for {repo_name} PR #{pr_number}",
             }
 
@@ -656,20 +705,24 @@ async def github_webhook(
 
             pr_title = issue_data.get("title", f"PR #{pr_number}")
 
-            async def async_command_review_dispatcher(repo: str, pr: int, title: str) -> None:
+            async def async_command_review_dispatcher(repo: str, pr: int, title: str, inst_id: Optional[int] = None) -> None:
                 pr_key = f"{repo}#{pr}"
                 pr_lock = get_pr_lock(pr_key)
                 async with pr_lock:
                     async with _global_review_semaphore:
                         loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
+                        if inst_id is not None:
+                            await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title, inst_id)
+                        else:
+                            await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
 
-            background_tasks.add_task(async_command_review_dispatcher, repo_name, pr_number, pr_title)
+            background_tasks.add_task(async_command_review_dispatcher, repo_name, pr_number, pr_title, installation_id)
             return {
                 "status": "accepted",
                 "command": "review",
                 "repository": repo_name,
                 "pr_number": pr_number,
+                "installation_id": installation_id,
                 "message": f"On-demand review queued for {repo_name} PR #{pr_number}",
             }
 
@@ -678,12 +731,16 @@ async def github_webhook(
         if explain_match:
             query = explain_match.group(1) or "Explain the findings and recommendations on this pull request."
             logger.info(f"Received '@hyperion explain' from {sender_login} on {repo_name} PR #{pr_number}: {query}")
-            background_tasks.add_task(process_explain_job, repo_name, pr_number, query, sender_login)
+            if installation_id is not None:
+                background_tasks.add_task(process_explain_job, repo_name, pr_number, query, sender_login, installation_id)
+            else:
+                background_tasks.add_task(process_explain_job, repo_name, pr_number, query, sender_login)
             return {
                 "status": "accepted",
                 "command": "explain",
                 "repository": repo_name,
                 "pr_number": pr_number,
+                "installation_id": installation_id,
                 "message": f"Explanation job queued for {repo_name} PR #{pr_number}",
             }
 
@@ -735,6 +792,8 @@ async def github_webhook(
     pr_title = pr_data.get("title", "Untitled PR")
     sender_info = payload.get("sender", {})
     sender_login = sender_info.get("login", "")
+    installation_info = payload.get("installation", {})
+    installation_id = installation_info.get("id") if isinstance(installation_info, dict) else None
 
     if not repo_name or not pr_number:
         logger.error("Missing repository or pull_request data in payload.")
@@ -781,7 +840,7 @@ async def github_webhook(
     _pr_cooldown_cache[cache_key] = current_time
 
     # 8. Queue async review task in dedicated bounded ThreadPoolExecutor (<100ms response)
-    async def async_review_dispatcher(repo: str, pr: int, title: str) -> None:
+    async def async_review_dispatcher(repo: str, pr: int, title: str, inst_id: Optional[int] = None) -> None:
         """Executes review pipeline: serialized per PR using dictionary-based Lock and bounded by Semaphore(3)."""
         pr_key = f"{repo}#{pr}"
         pr_lock = get_pr_lock(pr_key)
@@ -790,18 +849,22 @@ async def github_webhook(
             async with _global_review_semaphore:
                 loop = asyncio.get_running_loop()
                 try:
-                    await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
+                    if inst_id is not None:
+                        await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title, inst_id)
+                    else:
+                        await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
                 except Exception as exc:
                     logger.exception(f"Background review failed for {repo} PR #{pr}: {exc}")
 
-    background_tasks.add_task(async_review_dispatcher, repo_name, pr_number, pr_title)
-    logger.info(f"Queued background review job for {repo_name} PR #{pr_number}")
+    background_tasks.add_task(async_review_dispatcher, repo_name, pr_number, pr_title, installation_id)
+    logger.info(f"Queued background review job for {repo_name} PR #{pr_number} (installation_id={installation_id})")
 
     return {
         "status": "accepted",
         "action": action,
         "repository": repo_name,
         "pr_number": pr_number,
+        "installation_id": installation_id,
         "message": f"PR Review queued for {repo_name} #{pr_number}",
     }
 

@@ -44,16 +44,21 @@ def _run_async_safely(coro):
         return asyncio.run(coro)
 
 
-async def fetch_github_pr_diff_async(repo_name: str, pr_number: int) -> str:
+def _resolve_token(auth_token: Optional[str] = None) -> Optional[str]:
+    """Resolves active GitHub token: custom auth_token -> GITHUB_TOKEN environment variable."""
+    return auth_token or os.getenv("GITHUB_TOKEN")
+
+
+async def fetch_github_pr_diff_async(repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> str:
     """Fetches PR metadata and unified diff asynchronously using httpx.AsyncClient."""
     if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
         return f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
 
-    github_token = os.getenv("GITHUB_TOKEN")
+    github_token = _resolve_token(auth_token)
     if not github_token:
         return (
-            "Error: GITHUB_TOKEN environment variable is not set. "
-            "Please configure a GitHub Personal Access Token in your .env file."
+            "Error: GITHUB_TOKEN environment variable is not set and GitHub App token is not available. "
+            "Please configure GITHUB_TOKEN or install the GitHub App."
         )
 
     try:
@@ -106,14 +111,15 @@ async def post_or_edit_github_comment_async(
     pr_number: int,
     comment_body: str,
     comment_id: Optional[int] = None,
+    auth_token: Optional[str] = None,
 ) -> str:
     """Posts or updates an issue comment asynchronously using httpx.AsyncClient."""
     if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
         return f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
 
-    github_token = os.getenv("GITHUB_TOKEN")
+    github_token = _resolve_token(auth_token)
     if not github_token:
-        return "Error: GITHUB_TOKEN environment variable is not set."
+        return "Error: Neither GitHub App token nor GITHUB_TOKEN is available."
 
     try:
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
@@ -142,11 +148,15 @@ async def post_or_edit_github_comment_async(
         return f"Error posting/updating review comment to {repo_name} PR #{pr_number}: {str(e)}"
 
 
-async def post_initial_review_comment_async(repo_name: str, pr_number: int) -> Optional[int]:
+async def post_initial_review_comment_async(
+    repo_name: str,
+    pr_number: int,
+    auth_token: Optional[str] = None,
+) -> Optional[int]:
     """Posts the initial in-progress comment asynchronously and returns the comment ID."""
-    github_token = os.getenv("GITHUB_TOKEN")
+    github_token = _resolve_token(auth_token)
     if not github_token:
-        logger.error("GITHUB_TOKEN environment variable is not set; cannot post initial comment.")
+        logger.error("No valid GitHub token available; cannot post initial comment.")
         return None
     if not REPO_NAME_PATTERN.match(repo_name):
         logger.error(f"Invalid repo_name '{repo_name}' for post_initial_review_comment.")
@@ -197,12 +207,15 @@ class GitHubPRDiffTool(BaseTool):
         "Returns file paths, additions, deletions, and the patch diff content."
     )
     args_schema: Type[BaseModel] = GitHubPRDiffInput
+    auth_token: Optional[str] = None
 
-    def _run(self, repo_name: str, pr_number: int) -> str:
-        return _run_async_safely(fetch_github_pr_diff_async(repo_name, pr_number))
+    def _run(self, repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> str:
+        tok = auth_token or self.auth_token
+        return _run_async_safely(fetch_github_pr_diff_async(repo_name, pr_number, auth_token=tok))
 
-    async def _arun(self, repo_name: str, pr_number: int) -> str:
-        return await fetch_github_pr_diff_async(repo_name, pr_number)
+    async def _arun(self, repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> str:
+        tok = auth_token or self.auth_token
+        return await fetch_github_pr_diff_async(repo_name, pr_number, auth_token=tok)
 
 
 class PostGitHubCommentInput(BaseModel):
@@ -219,29 +232,36 @@ class PostGitHubCommentTool(BaseTool):
         "Strictly read-only with respect to code: does NOT approve, merge, or close the PR."
     )
     args_schema: Type[BaseModel] = PostGitHubCommentInput
+    auth_token: Optional[str] = None
 
-    def _run(self, repo_name: str, pr_number: int, comment_body: str, comment_id: Optional[int] = None) -> str:
-        return _run_async_safely(post_or_edit_github_comment_async(repo_name, pr_number, comment_body, comment_id))
+    def _run(self, repo_name: str, pr_number: int, comment_body: str, comment_id: Optional[int] = None, auth_token: Optional[str] = None) -> str:
+        tok = auth_token or self.auth_token
+        return _run_async_safely(post_or_edit_github_comment_async(repo_name, pr_number, comment_body, comment_id, auth_token=tok))
 
-    async def _arun(self, repo_name: str, pr_number: int, comment_body: str, comment_id: Optional[int] = None) -> str:
-        return await post_or_edit_github_comment_async(repo_name, pr_number, comment_body, comment_id)
+    async def _arun(self, repo_name: str, pr_number: int, comment_body: str, comment_id: Optional[int] = None, auth_token: Optional[str] = None) -> str:
+        tok = auth_token or self.auth_token
+        return await post_or_edit_github_comment_async(repo_name, pr_number, comment_body, comment_id, auth_token=tok)
 
-    def post_initial_review_comment(self, repo_name: str, pr_number: int) -> Optional[int]:
+    def post_initial_review_comment(self, repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> Optional[int]:
         """Synchronously posts initial in-progress comment (safe to call from sync worker threads)."""
-        res = _run_async_safely(post_initial_review_comment_async(repo_name, pr_number))
+        tok = auth_token or self.auth_token
+        res = _run_async_safely(post_initial_review_comment_async(repo_name, pr_number, auth_token=tok))
         return res if isinstance(res, int) else None
 
-    def update_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str) -> str:
+    def update_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str, auth_token: Optional[str] = None) -> str:
         """Synchronously updates an existing comment (safe to call from sync worker threads)."""
-        return _run_async_safely(post_or_edit_github_comment_async(repo_name, pr_number, review_body, comment_id=comment_id))
+        tok = auth_token or self.auth_token
+        return _run_async_safely(post_or_edit_github_comment_async(repo_name, pr_number, review_body, comment_id=comment_id, auth_token=tok))
 
-    async def apost_initial_review_comment(self, repo_name: str, pr_number: int) -> Optional[int]:
+    async def apost_initial_review_comment(self, repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> Optional[int]:
         """Asynchronously posts initial in-progress comment."""
-        return await post_initial_review_comment_async(repo_name, pr_number)
+        tok = auth_token or self.auth_token
+        return await post_initial_review_comment_async(repo_name, pr_number, auth_token=tok)
 
-    async def aupdate_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str) -> str:
+    async def aupdate_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str, auth_token: Optional[str] = None) -> str:
         """Asynchronously updates an existing comment."""
-        return await post_or_edit_github_comment_async(repo_name, pr_number, review_body, comment_id=comment_id)
+        tok = auth_token or self.auth_token
+        return await post_or_edit_github_comment_async(repo_name, pr_number, review_body, comment_id=comment_id, auth_token=tok)
 
     def submit_pr_review(
         self,
@@ -251,8 +271,10 @@ class PostGitHubCommentTool(BaseTool):
         event: str = "COMMENT",
         comments: Optional[List[Dict[str, Any]]] = None,
         commit_id: Optional[str] = None,
+        auth_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Synchronously submits a GitHub Pull Request Review (with inline diff comments)."""
+        tok = auth_token or self.auth_token
         return _run_async_safely(
             submit_github_pr_review_async(
                 repo_name=repo_name,
@@ -261,16 +283,19 @@ class PostGitHubCommentTool(BaseTool):
                 event=event,
                 comments=comments,
                 commit_id=commit_id,
+                auth_token=tok,
             )
         )
 
-    def get_pr_details(self, repo_name: str, pr_number: int) -> Optional[Dict[str, Any]]:
+    def get_pr_details(self, repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Synchronously retrieves PR metadata (head branch, commit SHA, base branch)."""
-        return _run_async_safely(get_pr_details_async(repo_name, pr_number))
+        tok = auth_token or self.auth_token
+        return _run_async_safely(get_pr_details_async(repo_name, pr_number, auth_token=tok))
 
-    def get_file_content_and_sha(self, repo_name: str, file_path: str, ref: str) -> Optional[Tuple[str, str]]:
+    def get_file_content_and_sha(self, repo_name: str, file_path: str, ref: str, auth_token: Optional[str] = None) -> Optional[Tuple[str, str]]:
         """Synchronously fetches file content and blob SHA from GitHub API."""
-        return _run_async_safely(get_file_content_and_sha_async(repo_name, file_path, ref))
+        tok = auth_token or self.auth_token
+        return _run_async_safely(get_file_content_and_sha_async(repo_name, file_path, ref, auth_token=tok))
 
     def commit_file_to_branch(
         self,
@@ -280,8 +305,10 @@ class PostGitHubCommentTool(BaseTool):
         new_content: str,
         blob_sha: str,
         message: str = "fix(hyperion): apply recommended code review fixes",
+        auth_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Synchronously commits updated file content directly to the target PR branch."""
+        tok = auth_token or self.auth_token
         return _run_async_safely(
             commit_file_to_branch_async(
                 repo_name=repo_name,
@@ -290,15 +317,16 @@ class PostGitHubCommentTool(BaseTool):
                 new_content=new_content,
                 blob_sha=blob_sha,
                 message=message,
+                auth_token=tok,
             )
         )
 
 
-async def get_pr_details_async(repo_name: str, pr_number: int) -> Optional[Dict[str, Any]]:
+async def get_pr_details_async(repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Fetches PR metadata including head branch ref, commit SHA, and base branch."""
     if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
         return None
-    github_token = os.getenv("GITHUB_TOKEN")
+    github_token = _resolve_token(auth_token)
     if not github_token:
         return None
 
@@ -332,6 +360,7 @@ async def submit_github_pr_review_async(
     event: str = "COMMENT",  # "COMMENT", "REQUEST_CHANGES", "APPROVE"
     comments: Optional[List[Dict[str, Any]]] = None,
     commit_id: Optional[str] = None,
+    auth_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Submits a GitHub PR review with optional inline line comments using POST /repos/{owner}/{repo}/pulls/{pr_number}/reviews.
@@ -340,9 +369,9 @@ async def submit_github_pr_review_async(
     if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
         return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
 
-    github_token = os.getenv("GITHUB_TOKEN")
+    github_token = _resolve_token(auth_token)
     if not github_token:
-        return {"success": False, "error": "GITHUB_TOKEN environment variable is not set."}
+        return {"success": False, "error": "No GitHub authentication token available."}
 
     payload: Dict[str, Any] = {
         "body": review_body,
@@ -398,6 +427,7 @@ async def get_file_content_and_sha_async(
     repo_name: str,
     file_path: str,
     ref: str,
+    auth_token: Optional[str] = None,
 ) -> Optional[Tuple[str, str]]:
     """
     Fetches the raw file content and its blob SHA from GitHub API at the specified ref/branch.
@@ -405,7 +435,7 @@ async def get_file_content_and_sha_async(
     """
     if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
         return None
-    github_token = os.getenv("GITHUB_TOKEN")
+    github_token = _resolve_token(auth_token)
     if not github_token:
         return None
 
@@ -433,6 +463,7 @@ async def commit_file_to_branch_async(
     new_content: str,
     blob_sha: str,
     message: str = "fix(hyperion): apply recommended code review fixes",
+    auth_token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Commits an updated file directly to a branch via GitHub Contents API PUT /repos/{owner}/{repo}/contents/{path}.
@@ -448,9 +479,9 @@ async def commit_file_to_branch_async(
             "error": f"Refusing to commit directly to protected branch '{branch}'. Please target a feature branch.",
         }
 
-    github_token = os.getenv("GITHUB_TOKEN")
+    github_token = _resolve_token(auth_token)
     if not github_token:
-        return {"success": False, "error": "GITHUB_TOKEN environment variable is not set."}
+        return {"success": False, "error": "No GitHub authentication token available."}
 
     b64_content = base64.b64encode(new_content.encode("utf-8")).decode("utf-8")
     payload = {
