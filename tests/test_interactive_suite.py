@@ -93,6 +93,23 @@ def test_build_inline_comments_with_suggestions():
     ]
     assert len(build_inline_comments(issues_outside, valid_diff_lines=valid_map)) == 0
 
+    # Natural language prose advice should NOT be wrapped in ```suggestion
+    prose_issue = [
+        CodeIssue(
+            file_path="src/service.py",
+            line_number=42,
+            category="PERFORMANCE",
+            severity="HIGH",
+            title="Event-Loop Starvation",
+            exploit_or_impact="Blocks the event loop.",
+            suggested_fix="Refactor all tool methods to be fully async and remove blocking calls like asyncio.run inside the request handler.",
+        )
+    ]
+    prose_inline = build_inline_comments(prose_issue, valid_diff_lines=valid_map)
+    assert len(prose_inline) == 1
+    assert "```suggestion" not in prose_inline[0]["body"]
+    assert "- **Recommended Fix:** Refactor all tool methods" in prose_inline[0]["body"]
+
 
 @pytest.mark.anyio
 async def test_commit_file_to_branch_protected_branch_safety():

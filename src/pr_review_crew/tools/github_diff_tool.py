@@ -498,6 +498,32 @@ def parse_valid_diff_lines(diff_text: str) -> Dict[str, Set[int]]:
     return valid_map
 
 
+def is_code_suggestion(text: str) -> bool:
+    """
+    Determines if text is a valid code snippet vs natural language prose/instructions.
+    Prevents placing English sentences into GitHub ```suggestion blocks.
+    """
+    text = text.strip()
+    if not text:
+        return False
+    if text.startswith("```"):
+        return True
+    prose_starters = (
+        "replace ", "refactor ", "use ", "ensure ", "remove ",
+        "implement ", "avoid ", "do not ", "consider ", "add ",
+        "update ", "change ", "make sure ", "wrap ", "switch "
+    )
+    lower = text.lower()
+    for starter in prose_starters:
+        if lower.startswith(starter):
+            if not any(token in text for token in (" = ", "def ", "class ", "import ", "return ", "async def ", "->", "raise ")):
+                return False
+    words = text.split()
+    if len(words) > 6 and not any(ch in text for ch in ("=", "(", ")", "{", "}", "[", "]", ":", ";", "_")):
+        return False
+    return True
+
+
 def build_inline_comments(
     issues: list,
     valid_diff_lines: Optional[Dict[str, Set[int]]] = None,
@@ -505,6 +531,7 @@ def build_inline_comments(
     """
     Formats CodeIssue objects into GitHub Review inline comment structures with ```suggestion blocks.
     If valid_diff_lines is provided, filters out comments on lines not present in the PR diff hunks.
+    Ensures natural language explanations are formatted as text, not broken ```suggestion blocks.
     """
     comments = []
     for issue in issues:
@@ -545,10 +572,12 @@ def build_inline_comments(
             lines.append("")
             if "```" in fix:
                 lines.append(fix)
-            else:
+            elif is_code_suggestion(fix):
                 lines.append("```suggestion")
                 lines.append(fix)
                 lines.append("```")
+            else:
+                lines.append(f"- **Recommended Fix:** {fix}")
 
         comments.append({
             "path": clean_path,
