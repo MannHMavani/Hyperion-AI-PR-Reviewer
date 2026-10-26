@@ -92,6 +92,48 @@ async def test_commit_file_to_branch_protected_branch_safety():
 
 
 @pytest.mark.anyio
+async def test_submit_github_pr_review_own_pr_fallback(monkeypatch):
+    """Verify that 422 'own pull request' falls back to 'COMMENT' and preserves inline comments."""
+    monkeypatch.setenv("GITHUB_TOKEN", "mock_token")
+
+    first_call = True
+
+    async def mock_post(url, headers, json):
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            # Simulate GitHub rejecting REQUEST_CHANGES on own PR
+            class MockResp1:
+                status_code = 422
+                text = '{"message":"Unprocessable Entity","errors":["Review Can not request changes on your own pull request"]}'
+                def json(self):
+                    return {"errors": ["Review Can not request changes on your own pull request"]}
+            return MockResp1()
+        else:
+            # Second call with COMMENT should succeed
+            assert json["event"] == "COMMENT"
+            assert "comments" in json
+            class MockResp2:
+                status_code = 200
+                text = '{"id": 999}'
+                def json(self):
+                    return {"id": 999, "html_url": "https://github.com/octocat/Hello-World/pull/1#pullrequestreview-999"}
+            return MockResp2()
+
+    with patch("httpx.AsyncClient.post", side_effect=mock_post):
+        res = await submit_github_pr_review_async(
+            repo_name="octocat/Hello-World",
+            pr_number=1,
+            review_body="Summary",
+            event="REQUEST_CHANGES",
+            comments=[{"path": "test.py", "line": 1, "body": "fix"}],
+        )
+
+    assert res["success"] is True
+    assert res["review_id"] == 999
+
+
+@pytest.mark.anyio
 async def test_issue_comment_ignored_if_not_pull_request(monkeypatch):
     """Verify issue_comment on an Issue without pull_request is ignored."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)

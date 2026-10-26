@@ -361,9 +361,26 @@ async def submit_github_pr_review_async(
                 data = resp.json()
                 logger.info(f"Successfully submitted GitHub review #{data.get('id')} on {repo_name} PR #{pr_number}")
                 return {"success": True, "review_id": data.get("id"), "html_url": data.get("html_url")}
-            elif resp.status_code == 422 and comments:
+
+            # Handle GitHub constraint: Cannot submit REQUEST_CHANGES or APPROVE on own pull request
+            if resp.status_code == 422 and "own pull request" in resp.text.lower():
+                logger.warning(
+                    f"GitHub rejected '{payload.get('event')}' on own PR #{pr_number}. "
+                    "Retrying review with 'COMMENT' event to preserve inline suggestions..."
+                )
+                payload["event"] = "COMMENT"
+                retry_resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
+                if retry_resp.status_code in (200, 201):
+                    data = retry_resp.json()
+                    logger.info(f"Successfully submitted GitHub review #{data.get('id')} as COMMENT on {repo_name} PR #{pr_number}")
+                    return {"success": True, "review_id": data.get("id"), "html_url": data.get("html_url")}
+                resp = retry_resp
+
+            # Fallback if comments were rejected (e.g. line outside diff hunk)
+            if resp.status_code == 422 and "comments" in payload:
                 logger.warning(f"Review with inline comments rejected (422). Retrying with summary body only...")
                 payload.pop("comments", None)
+                payload["event"] = "COMMENT"
                 retry_resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
                 if retry_resp.status_code in (200, 201):
                     data = retry_resp.json()
