@@ -78,17 +78,18 @@ class PostGitHubCommentInput(BaseModel):
     repo_name: str = Field(description="Full repository name, e.g. 'octocat/Hello-World'")
     pr_number: int = Field(description="Pull request number, e.g. 42")
     comment_body: str = Field(description="Markdown body of the review comment to post")
+    comment_id: Optional[int] = Field(default=None, description="Optional GitHub issue comment ID to edit in-place")
 
 
 class PostGitHubCommentTool(BaseTool):
     name: str = "post_github_pr_comment"
     description: str = (
-        "Posts a Markdown review comment to a GitHub pull request. "
+        "Posts or updates a Markdown review comment to a GitHub pull request. "
         "Strictly read-only with respect to code: does NOT approve, merge, or close the PR."
     )
     args_schema: Type[BaseModel] = PostGitHubCommentInput
 
-    def _run(self, repo_name: str, pr_number: int, comment_body: str) -> str:
+    def _run(self, repo_name: str, pr_number: int, comment_body: str, comment_id: Optional[int] = None) -> str:
         if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
             return f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
 
@@ -102,7 +103,47 @@ class PostGitHubCommentTool(BaseTool):
             g = Github(auth=auth, timeout=15)
             repo = g.get_repo(repo_name)
             pull = repo.get_pull(pr_number)
-            comment = pull.create_issue_comment(comment_body)
-            return f"Successfully posted review comment to {repo_name} PR #{pr_number} (Comment ID: {comment.id})."
+
+            if comment_id:
+                comment = pull.get_issue_comment(comment_id)
+                comment.edit(comment_body)
+                return f"Successfully updated review comment (ID: {comment_id}) on {repo_name} PR #{pr_number}."
+            else:
+                comment = pull.create_issue_comment(comment_body)
+                return f"Successfully posted review comment to {repo_name} PR #{pr_number} (Comment ID: {comment.id})."
         except Exception as e:
-            return f"Error posting review comment to {repo_name} PR #{pr_number}: {str(e)}"
+            return f"Error posting/updating review comment to {repo_name} PR #{pr_number}: {str(e)}"
+
+    def post_initial_review_comment(self, repo_name: str, pr_number: int) -> Optional[int]:
+        """
+        Posts an initial 'review in progress' comment to the PR and returns the created comment ID.
+        Returns None if posting fails or GITHUB_TOKEN is not configured.
+        """
+        github_token = os.getenv("GITHUB_TOKEN")
+        if not github_token or not REPO_NAME_PATTERN.match(repo_name):
+            return None
+
+        initial_body = (
+            "## ⚡ Hyperion PR Engine · Deep Diff Inspection\n\n"
+            "> 🔭 **Autonomous Review Triad Dispatched**\n"
+            "> Deploying specialized audit agents:\n"
+            "> - 🔒 **Security Auditor** — Threat vectors, credential leaks, SSRF & privilege escalation\n"
+            "> - ⚡ **Performance Optimizer** — Event-loop starvation, query scaling & memory leaks\n"
+            "> - 🏛️ **Principal Architect** — Consensus synthesis & turnkey remediation checklist\n>\n"
+            "> 📡 *Analyzing AST diffs... This dispatch will automatically update once consensus is reached.*"
+        )
+        try:
+            from github import Github, Auth
+            auth = Auth.Token(github_token)
+            g = Github(auth=auth, timeout=15)
+            repo = g.get_repo(repo_name)
+            pull = repo.get_pull(pr_number)
+            comment = pull.create_issue_comment(initial_body)
+            return comment.id
+        except Exception:
+            return None
+
+    def update_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str) -> str:
+        """Updates an existing PR review comment with final review results."""
+        return self._run(repo_name=repo_name, pr_number=pr_number, comment_body=review_body, comment_id=comment_id)
+

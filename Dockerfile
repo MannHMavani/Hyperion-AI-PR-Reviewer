@@ -32,8 +32,11 @@ RUN pip install --no-cache-dir --upgrade pip && \
 COPY src/ /app/src/
 COPY tests/ /app/tests/
 
-# Set ownership to non-root user
-RUN chown -R appuser:appgroup /app
+# Harden file permissions: set /app to 555 and /app/src files to 444, ensuring appuser cannot modify source code
+RUN chown -R root:root /app && \
+    chmod 555 /app && \
+    chmod -R 555 /app/src && \
+    find /app/src -type f -exec chmod 444 {} +
 
 USER appuser
 

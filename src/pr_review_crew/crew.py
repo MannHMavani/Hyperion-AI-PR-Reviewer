@@ -7,6 +7,7 @@ import os
 import ipaddress
 import socket
 from urllib.parse import urlparse
+import httpx
 from dotenv import load_dotenv
 from crewai import Agent, Crew, Process, Task, LLM
 from crewai.project import CrewBase, agent, crew, task
@@ -44,6 +45,31 @@ def is_safe_repository_url(url: str) -> bool:
     except Exception:
         return False
 
+
+class SSRFProtectedTransport(httpx.HTTPTransport):
+    """
+    Custom HTTPTransport that intercepts outgoing HTTP requests,
+    resolves target hostnames, and blocks private/loopback/link-local IP addresses
+    to prevent Server-Side Request Forgery (SSRF).
+    """
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        hostname = request.url.host
+        if hostname:
+            try:
+                ip_str = socket.gethostbyname(hostname)
+                ip = ipaddress.ip_address(ip_str)
+                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    raise httpx.RequestError(
+                        f"SSRF blocked: Hostname '{hostname}' resolved to forbidden IP '{ip_str}'",
+                        request=request,
+                    )
+            except (socket.gaierror, ValueError) as exc:
+                raise httpx.RequestError(
+                    f"SSRF DNS resolution failed for '{hostname}': {exc}",
+                    request=request,
+                )
+        return super().handle_request(request)
 
 
 def get_security_llm() -> LLM:
