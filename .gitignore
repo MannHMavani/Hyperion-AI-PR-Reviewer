@@ -1,0 +1,19 @@
+# Environment variables
+.env
+
+# Python Virtual Environments & Caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Benchmark artifacts & intermediate logs
+benchmark_*_results.json
+*.log
+
+# OS artifacts
+.DS_Store
+Thumbs.db
