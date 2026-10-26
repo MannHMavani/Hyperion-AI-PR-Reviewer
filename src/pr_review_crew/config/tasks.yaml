@@ -56,7 +56,7 @@ synthesis_task:
     
     Your objectives:
     1. Be concise, direct, and high-signal. Prioritize only genuine, actionable issues (max 3-4 top issues).
-    2. Eliminate duplicate findings, theoretical noise, and false positives.
+    2. Eliminate duplicate findings, theoretical noise, and false positives. Strictly verify findings against the diff: DO NOT flag hypothetical issues (e.g., do NOT claim unsafe YAML or command injection unless `yaml.load` or `shell=True` literally exists in the diff).
     3. Formulate an executive 1-2 sentence summary of the pull request.
     4. Compute objective health scores:
        - security_score (0-100)
@@ -67,8 +67,8 @@ synthesis_task:
        - 'REQUEST_CHANGES': Contains at least one CRITICAL or HIGH severity security/performance flaw.
        - 'COMMENT': Architectural suggestions or moderate improvements needed.
     6. Draft a concise AGENT FIX PROMPT:
-       - Short, direct instructions for an autonomous AI coding agent
-       - Clear target files and exact logic replacements
+       - Separate each numbered step onto a new line (1. ... \n2. ... \n3. ...); never write all steps on a single unbroken line.
+       - Clear target files and exact logic replacements.
     7. Compile a 3-5 item testable VERIFICATION CHECKLIST (`- [ ]`).
     8. Note 2-3 positive highlights.
   expected_output: >

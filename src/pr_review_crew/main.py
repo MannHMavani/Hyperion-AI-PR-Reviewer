@@ -64,16 +64,21 @@ def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: st
             lines.append("</details>")
             lines.append("")
 
-    # Collapsible Agent Fix Prompt to keep PR conversation tidy
-    fix_prompt = pr_output.agent_fix_prompt.prompt_instructions.strip()
+    # Format fix_prompt so numbered steps are clearly on separate lines to avoid horizontal scrollbars
+    raw_prompt = pr_output.agent_fix_prompt.prompt_instructions.strip()
+    import re
+    formatted_prompt = re.sub(r'(?<=\S)\s+(\d+\.\s)', r'\n\n\1', raw_prompt)
+
     checklist = [chk.replace("- [ ]", "").replace("[ ]", "").strip() for chk in pr_output.agent_fix_prompt.verification_checklist]
 
     lines.extend([
         "<details>",
         "<summary>🛠️ <b>Turnkey Agent Fix Prompt & Verification Checklist</b> (Click to expand)</summary>",
         "",
+        "> *Copy-paste directly into your AI coding assistant (Antigravity, Cursor, Claude Code):*",
+        "",
         "```text",
-        fix_prompt,
+        formatted_prompt,
         "```",
         "",
         "**Verification Checklist:**",

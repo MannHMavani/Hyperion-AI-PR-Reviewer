@@ -48,6 +48,7 @@ app = FastAPI(
 from collections import OrderedDict
 import re
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 
 # Configuration settings
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
@@ -57,8 +58,13 @@ MAX_CONCURRENT_REVIEWS = int(os.getenv("MAX_CONCURRENT_REVIEWS", "3"))  # Bounde
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 
-# Concurrency semaphore to prevent thread exhaustion and LLM rate-limit bans
+# Concurrency semaphore and dedicated bounded thread pool to prevent thread exhaustion
 _review_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REVIEWS)
+_review_executor = ThreadPoolExecutor(
+    max_workers=MAX_CONCURRENT_REVIEWS,
+    thread_name_prefix="pr_review_worker",
+)
+
 
 
 # Strict repository pattern to prevent SSRF and path traversal
@@ -349,12 +355,13 @@ async def github_webhook(
     # Update cooldown timestamp
     _pr_cooldown_cache[cache_key] = current_time
 
-    # 8. Queue async review task using asyncio.to_thread bounded by semaphore (<100ms response)
+    # 8. Queue async review task in dedicated bounded ThreadPoolExecutor (<100ms response)
     async def async_review_dispatcher(repo: str, pr: int, title: str) -> None:
-        """Executes synchronous crew pipeline in a dedicated worker thread bounded by concurrency semaphore."""
+        """Executes synchronous crew pipeline in dedicated bounded thread pool to prevent thread exhaustion."""
+        loop = asyncio.get_running_loop()
         async with _review_semaphore:
             try:
-                await asyncio.to_thread(process_pr_review_job, repo, pr, title)
+                await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
             except Exception as exc:
                 logger.exception(f"Background review failed for {repo} PR #{pr}: {exc}")
 

@@ -5,9 +5,13 @@ Security Note: Strictly operates via HTTPS APIs; never invokes raw subprocess co
 """
 
 import os
+import re
 from typing import Type, Optional
 from pydantic import BaseModel, Field
 from crewai.tools import BaseTool
+
+# Strict pattern for repository identifiers to prevent SSRF and path traversal
+REPO_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
 
 
 class GitHubPRDiffInput(BaseModel):
@@ -24,6 +28,9 @@ class GitHubPRDiffTool(BaseTool):
     args_schema: Type[BaseModel] = GitHubPRDiffInput
 
     def _run(self, repo_name: str, pr_number: int) -> str:
+        if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+            return f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
+
         github_token = os.getenv("GITHUB_TOKEN")
         if not github_token:
             return (
@@ -82,6 +89,9 @@ class PostGitHubCommentTool(BaseTool):
     args_schema: Type[BaseModel] = PostGitHubCommentInput
 
     def _run(self, repo_name: str, pr_number: int, comment_body: str) -> str:
+        if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+            return f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
+
         github_token = os.getenv("GITHUB_TOKEN")
         if not github_token:
             return "Error: GITHUB_TOKEN environment variable is not set."
