@@ -6,10 +6,11 @@ Security Note: Strictly operates via HTTPS APIs; never invokes raw subprocess co
 
 import os
 import re
+import base64
 import asyncio
 import logging
 import concurrent.futures
-from typing import Type, Optional, Dict
+from typing import Type, Optional, Dict, List, Any, Tuple
 import httpx
 from pydantic import BaseModel, Field
 from crewai.tools import BaseTool
@@ -241,3 +242,267 @@ class PostGitHubCommentTool(BaseTool):
     async def aupdate_review_comment(self, repo_name: str, pr_number: int, comment_id: int, review_body: str) -> str:
         """Asynchronously updates an existing comment."""
         return await post_or_edit_github_comment_async(repo_name, pr_number, review_body, comment_id=comment_id)
+
+    def submit_pr_review(
+        self,
+        repo_name: str,
+        pr_number: int,
+        review_body: str,
+        event: str = "COMMENT",
+        comments: Optional[List[Dict[str, Any]]] = None,
+        commit_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronously submits a GitHub Pull Request Review (with inline diff comments)."""
+        return _run_async_safely(
+            submit_github_pr_review_async(
+                repo_name=repo_name,
+                pr_number=pr_number,
+                review_body=review_body,
+                event=event,
+                comments=comments,
+                commit_id=commit_id,
+            )
+        )
+
+    def get_pr_details(self, repo_name: str, pr_number: int) -> Optional[Dict[str, Any]]:
+        """Synchronously retrieves PR metadata (head branch, commit SHA, base branch)."""
+        return _run_async_safely(get_pr_details_async(repo_name, pr_number))
+
+    def get_file_content_and_sha(self, repo_name: str, file_path: str, ref: str) -> Optional[Tuple[str, str]]:
+        """Synchronously fetches file content and blob SHA from GitHub API."""
+        return _run_async_safely(get_file_content_and_sha_async(repo_name, file_path, ref))
+
+    def commit_file_to_branch(
+        self,
+        repo_name: str,
+        branch: str,
+        file_path: str,
+        new_content: str,
+        blob_sha: str,
+        message: str = "fix(hyperion): apply recommended code review fixes",
+    ) -> Dict[str, Any]:
+        """Synchronously commits updated file content directly to the target PR branch."""
+        return _run_async_safely(
+            commit_file_to_branch_async(
+                repo_name=repo_name,
+                branch=branch,
+                file_path=file_path,
+                new_content=new_content,
+                blob_sha=blob_sha,
+                message=message,
+            )
+        )
+
+
+async def get_pr_details_async(repo_name: str, pr_number: int) -> Optional[Dict[str, Any]]:
+    """Fetches PR metadata including head branch ref, commit SHA, and base branch."""
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return None
+    github_token = os.getenv("GITHUB_TOKEN")
+    if not github_token:
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
+            resp = await client.get(url, headers=_get_github_headers(github_token))
+            if resp.status_code == 200:
+                data = resp.json()
+                return {
+                    "number": pr_number,
+                    "title": data.get("title", ""),
+                    "head_ref": data.get("head", {}).get("ref", ""),
+                    "head_sha": data.get("head", {}).get("sha", ""),
+                    "base_ref": data.get("base", {}).get("ref", ""),
+                    "head_repo": data.get("head", {}).get("repo", {}).get("full_name", repo_name),
+                    "author": data.get("user", {}).get("login", ""),
+                    "state": data.get("state", "open"),
+                }
+            logger.warning(f"Failed to fetch PR #{pr_number} details from {repo_name}: HTTP {resp.status_code}")
+            return None
+    except Exception as exc:
+        logger.error(f"Exception fetching PR #{pr_number} details: {exc}")
+        return None
+
+
+async def submit_github_pr_review_async(
+    repo_name: str,
+    pr_number: int,
+    review_body: str,
+    event: str = "COMMENT",  # "COMMENT", "REQUEST_CHANGES", "APPROVE"
+    comments: Optional[List[Dict[str, Any]]] = None,
+    commit_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Submits a GitHub PR review with optional inline line comments using POST /repos/{owner}/{repo}/pulls/{pr_number}/reviews.
+    If GitHub rejects inline comments with 422 (e.g. line outside diff hunk), automatically falls back to summary review.
+    """
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
+
+    github_token = os.getenv("GITHUB_TOKEN")
+    if not github_token:
+        return {"success": False, "error": "GITHUB_TOKEN environment variable is not set."}
+
+    payload: Dict[str, Any] = {
+        "body": review_body,
+        "event": event,
+    }
+    if commit_id:
+        payload["commit_id"] = commit_id
+    if comments:
+        payload["comments"] = comments
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews"
+            resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                logger.info(f"Successfully submitted GitHub review #{data.get('id')} on {repo_name} PR #{pr_number}")
+                return {"success": True, "review_id": data.get("id"), "html_url": data.get("html_url")}
+            elif resp.status_code == 422 and comments:
+                logger.warning(f"Review with inline comments rejected (422). Retrying with summary body only...")
+                payload.pop("comments", None)
+                retry_resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
+                if retry_resp.status_code in (200, 201):
+                    data = retry_resp.json()
+                    return {"success": True, "review_id": data.get("id"), "html_url": data.get("html_url")}
+                return {"success": False, "error": f"HTTP {retry_resp.status_code} - {retry_resp.text}"}
+            else:
+                logger.error(f"Failed to submit review: HTTP {resp.status_code} - {resp.text}")
+                return {"success": False, "error": f"HTTP {resp.status_code} - {resp.text}"}
+    except Exception as exc:
+        logger.error(f"Exception submitting GitHub review: {exc}")
+        return {"success": False, "error": str(exc)}
+
+
+async def get_file_content_and_sha_async(
+    repo_name: str,
+    file_path: str,
+    ref: str,
+) -> Optional[Tuple[str, str]]:
+    """
+    Fetches the raw file content and its blob SHA from GitHub API at the specified ref/branch.
+    Returns (raw_content_str, blob_sha) or None if not found.
+    """
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return None
+    github_token = os.getenv("GITHUB_TOKEN")
+    if not github_token:
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            url = f"https://api.github.com/repos/{repo_name}/contents/{file_path}?ref={ref}"
+            resp = await client.get(url, headers=_get_github_headers(github_token))
+            if resp.status_code == 200:
+                data = resp.json()
+                blob_sha = data.get("sha", "")
+                raw_b64 = data.get("content", "")
+                content = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+                return content, blob_sha
+            logger.warning(f"File {file_path} not found at {ref} in {repo_name} (HTTP {resp.status_code})")
+            return None
+    except Exception as exc:
+        logger.error(f"Exception fetching file {file_path}: {exc}")
+        return None
+
+
+async def commit_file_to_branch_async(
+    repo_name: str,
+    branch: str,
+    file_path: str,
+    new_content: str,
+    blob_sha: str,
+    message: str = "fix(hyperion): apply recommended code review fixes",
+) -> Dict[str, Any]:
+    """
+    Commits an updated file directly to a branch via GitHub Contents API PUT /repos/{owner}/{repo}/contents/{path}.
+    Returns {"success": True, "commit_sha": str} or {"success": False, "error": str}.
+    """
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
+
+    # Safety check: prevent direct commits to default protected branches
+    if branch.strip().lower() in {"main", "master", "develop", "production"}:
+        return {
+            "success": False,
+            "error": f"Refusing to commit directly to protected branch '{branch}'. Please target a feature branch.",
+        }
+
+    github_token = os.getenv("GITHUB_TOKEN")
+    if not github_token:
+        return {"success": False, "error": "GITHUB_TOKEN environment variable is not set."}
+
+    b64_content = base64.b64encode(new_content.encode("utf-8")).decode("utf-8")
+    payload = {
+        "message": message,
+        "content": b64_content,
+        "sha": blob_sha,
+        "branch": branch,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            url = f"https://api.github.com/repos/{repo_name}/contents/{file_path}"
+            resp = await client.put(url, headers=_get_github_headers(github_token), json=payload)
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                commit_sha = data.get("commit", {}).get("sha", "")
+                logger.info(f"Successfully committed {file_path} to {branch} in {repo_name} (Commit: {commit_sha[:7]})")
+                return {"success": True, "commit_sha": commit_sha, "commit_url": data.get("commit", {}).get("html_url")}
+            else:
+                logger.error(f"Failed to commit {file_path} to {branch}: HTTP {resp.status_code} - {resp.text}")
+                return {"success": False, "error": f"HTTP {resp.status_code} - {resp.text}"}
+    except Exception as exc:
+        logger.error(f"Exception committing {file_path} to {branch}: {exc}")
+        return {"success": False, "error": str(exc)}
+
+
+def build_inline_comments(issues: list) -> List[Dict[str, Any]]:
+    """
+    Formats CodeIssue objects into GitHub Review inline comment structures with ```suggestion blocks.
+    """
+    comments = []
+    for issue in issues:
+        file_path = getattr(issue, "file_path", None)
+        line_number = getattr(issue, "line_number", None)
+        if not file_path or not line_number or not isinstance(line_number, int) or line_number <= 0:
+            continue
+
+        category = getattr(issue, "category", "GENERAL")
+        severity = getattr(issue, "severity", "MEDIUM")
+        title = getattr(issue, "title", "Code Issue")
+        impact = getattr(issue, "exploit_or_impact", "")
+        fix = (getattr(issue, "suggested_fix", "") or "").strip()
+
+        category_emoji = {
+            "SECURITY": "🔒",
+            "PERFORMANCE": "⚡",
+            "LOGIC": "🐞",
+            "ARCHITECTURE": "🏛️",
+            "MAINTAINABILITY": "🛠️",
+        }.get(category, "⚠️")
+
+        lines = [
+            f"### {category_emoji} [{severity}] {title}",
+            "",
+            f"- **Impact:** {impact}",
+        ]
+        if fix:
+            lines.append("")
+            if "```" in fix:
+                lines.append(fix)
+            else:
+                lines.append("```suggestion")
+                lines.append(fix)
+                lines.append("```")
+
+        comments.append({
+            "path": file_path,
+            "line": line_number,
+            "side": "RIGHT",
+            "body": "\n".join(lines),
+        })
+    return comments

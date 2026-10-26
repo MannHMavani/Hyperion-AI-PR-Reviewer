@@ -27,7 +27,11 @@ from fastapi.responses import JSONResponse
 import uvicorn
 
 from src.pr_review_crew.crew import PRReviewCrew
-from src.pr_review_crew.tools.github_diff_tool import GitHubPRDiffTool, PostGitHubCommentTool
+from src.pr_review_crew.tools.github_diff_tool import (
+    GitHubPRDiffTool,
+    PostGitHubCommentTool,
+    build_inline_comments,
+)
 from src.pr_review_crew.schemas import PullRequestReviewOutput
 from src.pr_review_crew.main import format_markdown_review
 
@@ -134,6 +138,28 @@ class BoundedTTLCache:
     def __len__(self) -> int:
         self._evict_expired(time.time())
         return len(self._cache)
+
+    def __contains__(self, key: str) -> bool:
+        now = time.time()
+        self._evict_expired(now)
+        if key in self._cache:
+            if now - self._cache[key] < self.ttl:
+                return True
+            del self._cache[key]
+        return False
+
+    def __delitem__(self, key: str) -> None:
+        if key in self._cache:
+            del self._cache[key]
+
+    def pop(self, key: str, default: Any = None) -> Any:
+        now = time.time()
+        self._evict_expired(now)
+        if key in self._cache:
+            val = self._cache.pop(key)
+            if now - val < self.ttl:
+                return val
+        return default
 
     def clear(self) -> None:
         self._cache.clear()
@@ -257,6 +283,23 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
             else:
                 logger.info(f"✅ Successfully posted new review comment for {repo_name} PR #{pr_number}. Response: {post_response}")
 
+        # Step 5: If there are line-specific issues, submit inline annotations via GitHub Reviews API
+        if isinstance(pydantic_output, PullRequestReviewOutput) and pydantic_output.issues:
+            inline_comments = build_inline_comments(pydantic_output.issues)
+            if inline_comments:
+                review_event = "REQUEST_CHANGES" if pydantic_output.merge_recommendation == "REQUEST_CHANGES" else "COMMENT"
+                try:
+                    review_res = comment_tool.submit_pr_review(
+                        repo_name=repo_name,
+                        pr_number=pr_number,
+                        review_body=f"## ⚡ Hyperion Code Review · Line Findings\n\nIdentified {len(inline_comments)} inline issue(s) with recommended 1-click fixes below.",
+                        event=review_event,
+                        comments=inline_comments,
+                    )
+                    logger.info(f"Submitted inline PR review for {repo_name} PR #{pr_number}: {review_res}")
+                except Exception as rev_exc:
+                    logger.warning(f"Could not submit inline PR review: {rev_exc}")
+
     except Exception as exc:
         logger.exception(f"❌ Error during PR review execution for {repo_name} PR #{pr_number}: {exc}")
         if comment_id and isinstance(comment_id, int):
@@ -269,6 +312,198 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str) -> None
                 comment_tool.update_review_comment(repo_name, pr_number, comment_id, failure_body)
             except Exception:
                 pass
+
+
+def generate_patched_file_content(file_path: str, original_content: str, issues: list) -> str:
+    """
+    Synthesizes the updated file content by applying suggested fixes to the original file.
+    Validates Python files with AST parsing before returning.
+    """
+    from crewai import LLM
+    issues_desc = "\n".join([
+        f"- Line {getattr(i, 'line_number', '?')}: {getattr(i, 'title', '')}\n  Suggested fix:\n{getattr(i, 'suggested_fix', '')}"
+        for i in issues
+    ])
+    prompt = (
+        f"You are Hyperion's automated code refactoring engine.\n"
+        f"Apply the following security and performance fixes to the file '{file_path}'.\n\n"
+        f"### ISSUES & SUGGESTED FIXES:\n{issues_desc}\n\n"
+        f"### ORIGINAL FILE CONTENT:\n```\n{original_content}\n```\n\n"
+        f"CRITICAL RULES:\n"
+        f"1. Return the COMPLETE, ENTIRE updated file content with the fixes cleanly incorporated.\n"
+        f"2. Preserve all existing unaffected code, functions, comments, and structure.\n"
+        f"3. Ensure the code is syntactically valid and has no compile or syntax errors.\n"
+        f"4. Do NOT wrap your response in markdown code blocks or backticks. Output ONLY the raw file content."
+    )
+    model_name = os.getenv("SYNTH_AGENT_MODEL", "gemini/gemini-2.5-flash")
+    llm = LLM(model=model_name)
+    patched = llm.call(prompt).strip()
+
+    if patched.startswith("```"):
+        first_newline = patched.find("\n")
+        if first_newline != -1:
+            patched = patched[first_newline + 1:]
+    if patched.endswith("```"):
+        patched = patched[:-3].rstrip()
+
+    if file_path.endswith(".py"):
+        import ast
+        try:
+            ast.parse(patched)
+        except SyntaxError as e:
+            logger.warning(f"Patched Python file {file_path} failed AST check: {e}. Falling back to original.")
+            return original_content
+
+    return patched
+
+
+def process_explain_job(repo_name: str, pr_number: int, query: str, requester: str) -> None:
+    """Answers developer questions about the PR review findings using LLM."""
+    logger.info(f"💡 Processing @hyperion explain for {repo_name} PR #{pr_number} by @{requester}: '{query}'")
+    comment_tool = PostGitHubCommentTool()
+    diff_tool = GitHubPRDiffTool()
+    diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
+
+    prompt = (
+        f"You are Hyperion, an expert Principal Security & Architecture Reviewer.\n"
+        f"A developer (@{requester}) asked on PR #{pr_number}: '{query}'\n\n"
+        f"Here is the pull request diff for context:\n{diff_content[:10000]}\n\n"
+        f"Provide a helpful, concise, constructive response answering their question. "
+        f"Explain the technical reasoning clearly and provide actionable recommendations. "
+        f"Keep the response under 3-4 paragraphs. Use markdown formatting with code examples if helpful."
+    )
+    try:
+        from crewai import LLM
+        model_name = os.getenv("SYNTH_AGENT_MODEL", "gemini/gemini-2.5-flash")
+        llm = LLM(model=model_name)
+        explanation = llm.call(prompt)
+        reply_body = (
+            f"## ⚡ Hyperion Code Review · Q&A\n\n"
+            f"@{requester} asked: *\"{query}\"*\n\n"
+            f"---\n\n"
+            f"{explanation}"
+        )
+        comment_tool._run(repo_name=repo_name, pr_number=pr_number, comment_body=reply_body)
+        logger.info(f"Posted explanation reply on {repo_name} PR #{pr_number}")
+    except Exception as exc:
+        logger.exception(f"Failed to generate explanation for {repo_name} PR #{pr_number}: {exc}")
+
+
+def process_autofix_job(repo_name: str, pr_number: int, requester: str) -> None:
+    """
+    Applies recommended code fixes directly to the PR's current feature branch (head.ref).
+    Does NOT open a new PR. Commits directly to the existing PR branch.
+    """
+    logger.info(f"🛠️ Starting Auto-Fix job for {repo_name} PR #{pr_number} requested by @{requester}")
+    comment_tool = PostGitHubCommentTool()
+
+    # 1. Fetch PR details (branch name, repo)
+    pr_details = comment_tool.get_pr_details(repo_name, pr_number)
+    if not pr_details:
+        comment_tool._run(
+            repo_name=repo_name,
+            pr_number=pr_number,
+            comment_body="## ⚡ Hyperion Code Review · Auto-Fix\n\n❌ **Failed to retrieve PR branch details.** Cannot apply fixes.",
+        )
+        return
+
+    head_ref = pr_details.get("head_ref")
+    head_repo = pr_details.get("head_repo", repo_name)
+
+    # 2. Safety check: prevent committing directly to protected branches
+    if head_ref in {"main", "master", "develop", "production"}:
+        comment_tool._run(
+            repo_name=repo_name,
+            pr_number=pr_number,
+            comment_body=f"## ⚡ Hyperion Code Review · Auto-Fix\n\n⚠️ **Refusing direct commit:** The PR branch `{head_ref}` is a protected branch.",
+        )
+        return
+
+    # 3. Post initial in-progress comment
+    status_comment_id = comment_tool.post_initial_review_comment(repo_name, pr_number)
+
+    try:
+        # 4. Fetch PR diff & run review crew to discover findings
+        diff_tool = GitHubPRDiffTool()
+        diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
+        crew_runner = PRReviewCrew()
+        crew_result = crew_runner.crew().kickoff(inputs={"diff_content": diff_content})
+        pydantic_output = getattr(crew_result, "pydantic", None)
+
+        if not isinstance(pydantic_output, PullRequestReviewOutput) or not pydantic_output.issues:
+            msg = f"## ⚡ Hyperion Code Review · Auto-Fix\n\n🎉 **No actionable issues detected to remediate on `{head_ref}`.**"
+            if status_comment_id and isinstance(status_comment_id, int):
+                comment_tool.update_review_comment(repo_name, pr_number, status_comment_id, msg)
+            else:
+                comment_tool._run(repo_name, pr_number, msg)
+            return
+
+        # 5. Group issues by file_path
+        issues_by_file: Dict[str, list] = {}
+        for issue in pydantic_output.issues:
+            if issue.file_path and issue.suggested_fix:
+                issues_by_file.setdefault(issue.file_path, []).append(issue)
+
+        if not issues_by_file:
+            msg = f"## ⚡ Hyperion Code Review · Auto-Fix\n\n⚠️ **No code replacements available in review findings.**"
+            if status_comment_id and isinstance(status_comment_id, int):
+                comment_tool.update_review_comment(repo_name, pr_number, status_comment_id, msg)
+            else:
+                comment_tool._run(repo_name, pr_number, msg)
+            return
+
+        # 6. For each file, fetch current content from GitHub, generate patch, and commit directly to head_ref
+        committed_files = []
+        for file_path, issues in issues_by_file.items():
+            file_data = comment_tool.get_file_content_and_sha(head_repo, file_path, head_ref)
+            if not file_data:
+                logger.warning(f"Could not fetch {file_path} from {head_repo}@{head_ref}")
+                continue
+
+            original_content, blob_sha = file_data
+            updated_content = generate_patched_file_content(file_path, original_content, issues)
+
+            if updated_content == original_content:
+                logger.info(f"No changes generated for {file_path}")
+                continue
+
+            commit_res = comment_tool.commit_file_to_branch(
+                repo_name=head_repo,
+                branch=head_ref,
+                file_path=file_path,
+                new_content=updated_content,
+                blob_sha=blob_sha,
+                message=f"fix(hyperion): resolve code review issues in {file_path}",
+            )
+
+            if commit_res.get("success"):
+                committed_files.append((file_path, commit_res.get("commit_sha", "")[:7]))
+
+        # 7. Post final confirmation comment
+        if committed_files:
+            summary_lines = "\n".join([f"- `{f}` (commit: `{sha}`)" for f, sha in committed_files])
+            final_body = (
+                f"## ⚡ Hyperion Code Review · Fixes Applied\n\n"
+                f"✅ **Successfully committed fixes directly to branch `{head_ref}`!**\n\n"
+                f"### 🛠️ Updated Files:\n"
+                f"{summary_lines}\n\n"
+                f"> 💡 *The pull request diff has been automatically updated with these changes.*"
+            )
+        else:
+            final_body = f"## ⚡ Hyperion Code Review · Auto-Fix\n\n❌ **Could not apply fixes.** Files could not be updated on `{head_ref}`."
+
+        if status_comment_id and isinstance(status_comment_id, int):
+            comment_tool.update_review_comment(repo_name, pr_number, status_comment_id, final_body)
+        else:
+            comment_tool._run(repo_name, pr_number, final_body)
+
+    except Exception as exc:
+        logger.exception(f"Error during Auto-Fix execution on {repo_name} PR #{pr_number}: {exc}")
+        err_msg = f"## ⚡ Hyperion Code Review · Auto-Fix\n\n⚠️ *An error occurred while applying fixes:* `{str(exc)}`"
+        if status_comment_id and isinstance(status_comment_id, int):
+            comment_tool.update_review_comment(repo_name, pr_number, status_comment_id, err_msg)
+        else:
+            comment_tool._run(repo_name, pr_number, err_msg)
 
 
 
@@ -341,6 +576,129 @@ async def github_webhook(
     if x_github_event == "ping":
         logger.info("Received GitHub ping event. Webhook connection confirmed.")
         return JSONResponse(status_code=status.HTTP_200_OK, content={"message": "Pong! Webhook configured successfully."})
+
+    # 2.1 Handle 'issue_comment' event for @hyperion commands
+    if x_github_event == "issue_comment":
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            logger.error(f"Failed to parse JSON body for issue_comment: {exc}")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload.")
+
+        action = payload.get("action")
+        if action != "created":
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"status": "ignored", "reason": f"issue_comment action '{action}' is not monitored."},
+            )
+
+        issue_data = payload.get("issue", {})
+        # Must be a PR comment (not a plain issue)
+        if not issue_data.get("pull_request"):
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"status": "ignored", "reason": "Comment is on an issue, not a pull request."},
+            )
+
+        repo_info = payload.get("repository", {})
+        repo_name = repo_info.get("full_name")
+        pr_number = issue_data.get("number")
+        comment_data = payload.get("comment", {})
+        comment_body = comment_data.get("body", "").strip()
+        sender_info = payload.get("sender", {})
+        sender_login = sender_info.get("login", "")
+        author_association = comment_data.get("author_association", "")
+
+        # Anti-loop: ignore bot comments
+        if sender_login.endswith("[bot]"):
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={"status": "ignored", "reason": f"Bot comment by '{sender_login}' ignored."},
+            )
+
+        # Check repository validity
+        if not repo_name or not pr_number or not validate_repo_name(repo_name):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid repository format or missing PR number.",
+            )
+
+        # Check authorization: user must be collaborator, member, owner, or author
+        allowed_roles = {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"}
+        if author_association not in allowed_roles:
+            logger.warning(f"Unauthorized @hyperion command attempt by '{sender_login}' (role: {author_association})")
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"status": "rejected", "reason": f"User '{sender_login}' is not authorized to execute bot commands."},
+            )
+
+        # Command matching:
+        # 1. @hyperion apply-fixes
+        if re.search(r"@hyperion\s+apply-fixes\b", comment_body, re.I):
+            logger.info(f"Received '@hyperion apply-fixes' command from {sender_login} on {repo_name} PR #{pr_number}")
+            background_tasks.add_task(process_autofix_job, repo_name, pr_number, sender_login)
+            return {
+                "status": "accepted",
+                "command": "apply-fixes",
+                "repository": repo_name,
+                "pr_number": pr_number,
+                "message": f"Auto-fix job queued for {repo_name} PR #{pr_number}",
+            }
+
+        # 2. @hyperion review / re-review
+        elif re.search(r"@hyperion\s+(?:review|re-review)\b", comment_body, re.I):
+            logger.info(f"Received '@hyperion review' command from {sender_login} on {repo_name} PR #{pr_number}")
+            cache_key = f"{repo_name}#{pr_number}"
+            if cache_key in _pr_cooldown_cache:
+                del _pr_cooldown_cache[cache_key]
+
+            pr_title = issue_data.get("title", f"PR #{pr_number}")
+
+            async def async_command_review_dispatcher(repo: str, pr: int, title: str) -> None:
+                pr_key = f"{repo}#{pr}"
+                pr_lock = get_pr_lock(pr_key)
+                async with pr_lock:
+                    async with _global_review_semaphore:
+                        loop = asyncio.get_running_loop()
+                        await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
+
+            background_tasks.add_task(async_command_review_dispatcher, repo_name, pr_number, pr_title)
+            return {
+                "status": "accepted",
+                "command": "review",
+                "repository": repo_name,
+                "pr_number": pr_number,
+                "message": f"On-demand review queued for {repo_name} PR #{pr_number}",
+            }
+
+        # 3. @hyperion explain <topic>
+        explain_match = re.search(r"@hyperion\s+explain(?:\s+(.+))?$", comment_body, re.I)
+        if explain_match:
+            query = explain_match.group(1) or "Explain the findings and recommendations on this pull request."
+            logger.info(f"Received '@hyperion explain' from {sender_login} on {repo_name} PR #{pr_number}: {query}")
+            background_tasks.add_task(process_explain_job, repo_name, pr_number, query, sender_login)
+            return {
+                "status": "accepted",
+                "command": "explain",
+                "repository": repo_name,
+                "pr_number": pr_number,
+                "message": f"Explanation job queued for {repo_name} PR #{pr_number}",
+            }
+
+        # Unrecognized @hyperion command or general mention
+        if "@hyperion" in comment_body.lower():
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "status": "ignored",
+                    "reason": "Unrecognized @hyperion command. Supported: @hyperion apply-fixes, @hyperion review, @hyperion explain <query>",
+                },
+            )
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "ignored", "reason": "Comment does not mention @hyperion."},
+        )
 
     # 3. Handle non-PR events
     if x_github_event != "pull_request":
