@@ -48,8 +48,9 @@ Fill in the fields exactly as follows:
 ### Step 3: Select Trigger Events
 1. Under **"Which events would you like to trigger this webhook?"**, select:
    - 🔘 **Let me select individual events.**
-2. Check the box for:
+2. Check the boxes for:
    - ✅ **Pull requests** *(Triggers on PR opened, synchronize/new push, reopened)*
+   - ✅ **Issue comments** *(Enables `@hyperion` interactive bot commands in PR discussion)*
 3. Ensure **Active** is checked.
 4. Click **Add webhook**.
 
@@ -67,11 +68,24 @@ Fill in the fields exactly as follows:
    > - ⚡ Performance — Spotting slow queries, memory leaks & blocking calls
    > - 🛠️ Code Health — Reviewing architecture, best practices & ready-to-use fixes
    ```
-3. Once the multi-agent triad finishes synthesizing consensus (~15–30 seconds), the comment is **automatically updated in-place** with:
-   - Executive Summary & Health Scores (Security, Performance, Confidence)
-   - Actionable Findings with exact file paths & line numbers
-   - Production-grade code fix snippets
-   - A copy-pasteable **Turnkey Agent Fix Prompt** and verification checklist
+3. Once the multi-agent triad finishes synthesizing consensus (~15–30 seconds):
+   - **Summary Review:** The comment is **automatically updated in-place** with health scores, executive summary, actionable findings, and turnkey fix prompts.
+   - **📍 Inline Diff Reviews:** Annotations are posted directly onto the exact changed lines in the GitHub **Files changed** diff tab, featuring 1-click GitHub `Commit suggestion` buttons.
+
+---
+
+## 🤖 Interactive Bot Commands
+
+Hyperion listens to PR comments and empowers developers to interact with the review crew directly from the PR thread:
+
+| Command | Action | Description |
+|---|---|---|
+| `@hyperion review` | 🔄 **On-Demand Re-Audit** | Bypasses the cooldown cache and immediately re-evaluates the entire PR diff. |
+| `@hyperion explain <query>` | 💬 **Interactive Q&A** | Answers questions about specific findings, security implications, or architectural tradeoffs. |
+| `@hyperion apply-fixes` | 🛠️ **Direct Branch Auto-Fix** | Atomically applies all verified AST-safe code suggestions directly to the PR's current branch in-place (no auxiliary PRs created). |
+
+> [!NOTE]
+> **Branch Protection Guard:** `@hyperion apply-fixes` will safely reject direct commits to protected branches (`main`, `master`, `develop`, `production`) to protect production stability. Always use feature branches for pull requests.
 
 ---
 
