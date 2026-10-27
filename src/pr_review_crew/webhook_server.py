@@ -194,8 +194,64 @@ class BoundedTTLCache:
             self._cache.clear()
 
 
+class BoundedLRUCache:
+    """
+    Thread-safe O(1) bounded LRU cache using OrderedDict.
+    Protected by threading.RLock to safely track metadata (e.g. latest commit SHAs) across threads.
+    """
+
+    def __init__(self, maxsize: int = 1000):
+        self.maxsize = maxsize
+        self._cache: OrderedDict[str, Any] = OrderedDict()
+        self._lock = threading.RLock()
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return self._cache[key]
+            return default
+
+    def set(self, key: str, value: Any) -> None:
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+            elif len(self._cache) >= self.maxsize:
+                self._cache.popitem(last=False)
+            self._cache[key] = value
+
+    def __getitem__(self, key: str) -> Any:
+        val = self.get(key)
+        if val is None:
+            raise KeyError(key)
+        return val
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self.set(key, value)
+
+    def __contains__(self, key: str) -> bool:
+        with self._lock:
+            return key in self._cache
+
+    def pop(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self._cache.pop(key, default)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._cache)
+
+
 # Bounded in-memory cooldown cache (max 1000 PRs, 3-minute TTL)
 _pr_cooldown_cache = BoundedTTLCache(maxsize=1000, ttl=COOLDOWN_SECONDS)
+# Tracks the last reviewed commit SHA per PR to enable immediate re-reviews on new commits
+_pr_last_reviewed_sha = BoundedLRUCache(maxsize=1000)
+# Tracks the latest target commit SHA queued per PR to gracefully drop superseded intermediate jobs
+_pr_target_sha = BoundedLRUCache(maxsize=1000)
 
 
 
@@ -791,6 +847,7 @@ async def health_check():
         "github_app_configured": app_configured,
         "cooldown_seconds": COOLDOWN_SECONDS,
         "active_cooldowns_tracked": len(_pr_cooldown_cache),
+        "active_prs_tracked": len(_pr_last_reviewed_sha),
     }
 
 
@@ -953,6 +1010,8 @@ async def github_webhook(
             cache_key = f"{repo_name}#{pr_number}"
             if cache_key in _pr_cooldown_cache:
                 del _pr_cooldown_cache[cache_key]
+            _pr_last_reviewed_sha.pop(cache_key, None)
+            _pr_target_sha.pop(cache_key, None)
 
             pr_title = issue_data.get("title", f"PR #{pr_number}")
 
@@ -1069,14 +1128,24 @@ async def github_webhook(
             content={"status": "ignored", "reason": f"Bot triggered event by '{sender_login}' ignored."},
         )
 
-    # 7. Cooldown / Rate Limiting Deduplication
+    # 7. Cooldown / Rate Limiting Deduplication (SHA-aware)
+    head_sha = pr_data.get("head", {}).get("sha") or payload.get("after") or ""
     cache_key = f"{repo_name}#{pr_number}"
     current_time = time.time()
-    last_processed = _pr_cooldown_cache.get(cache_key, 0)
+    last_processed = _pr_cooldown_cache.get(cache_key, 0.0)
+    last_sha = _pr_last_reviewed_sha.get(cache_key)
 
-    if current_time - last_processed < COOLDOWN_SECONDS:
+    # A commit is genuinely new if head_sha is provided, a previous SHA was recorded,
+    # and the new head_sha differs from the previous one.
+    is_new_commit = bool(head_sha and last_sha and head_sha != last_sha)
+
+    # Cooldown applies only if this is NOT a new commit (i.e. identical commit repeated or SHA unavailable)
+    if not is_new_commit and (current_time - last_processed < COOLDOWN_SECONDS):
         remaining = int(COOLDOWN_SECONDS - (current_time - last_processed))
-        logger.warning(f"Cooldown active for {cache_key}. Remaining: {remaining}s. Skipping duplicate review.")
+        logger.warning(
+            f"Cooldown active for {cache_key} (commit: {head_sha[:8] if head_sha else 'unknown'}). "
+            f"Remaining: {remaining}s. Skipping duplicate review."
+        )
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={
@@ -1084,19 +1153,35 @@ async def github_webhook(
                 "reason": f"Cooldown active ({remaining}s remaining). Rapid duplicate push ignored.",
                 "pr": pr_number,
                 "repo": repo_name,
+                "head_sha": head_sha,
             },
         )
 
-    # Update cooldown timestamp
+    # Update cooldown timestamp and track the current target SHA
     _pr_cooldown_cache[cache_key] = current_time
+    if head_sha:
+        _pr_last_reviewed_sha.set(cache_key, head_sha)
+        _pr_target_sha.set(cache_key, head_sha)
 
     # 8. Queue async review task in dedicated bounded ThreadPoolExecutor (<100ms response)
-    async def async_review_dispatcher(repo: str, pr: int, title: str, inst_id: Optional[int] = None) -> None:
+    async def async_review_dispatcher(
+        repo: str, pr: int, title: str, inst_id: Optional[int] = None, target_sha: Optional[str] = None
+    ) -> None:
         """Executes review pipeline: serialized per PR using dictionary-based Lock and bounded by Semaphore(3)."""
         pr_key = f"{repo}#{pr}"
         pr_lock = get_pr_lock(pr_key)
 
         async with pr_lock:
+            # Check if superseded by a newer commit pushed while waiting in queue
+            if target_sha:
+                latest_target = _pr_target_sha.get(pr_key)
+                if latest_target and latest_target != target_sha:
+                    logger.info(
+                        f"Skipping superseded review for {pr_key} at commit {target_sha[:8]} "
+                        f"(superseded by {latest_target[:8]})."
+                    )
+                    return
+
             async with _global_review_semaphore:
                 loop = asyncio.get_running_loop()
                 try:
@@ -1107,8 +1192,11 @@ async def github_webhook(
                 except Exception as exc:
                     logger.exception(f"Background review failed for {repo} PR #{pr}: {exc}")
 
-    background_tasks.add_task(async_review_dispatcher, repo_name, pr_number, pr_title, installation_id)
-    logger.info(f"Queued background review job for {repo_name} PR #{pr_number} (installation_id={installation_id})")
+    background_tasks.add_task(async_review_dispatcher, repo_name, pr_number, pr_title, installation_id, head_sha)
+    logger.info(
+        f"Queued background review job for {repo_name} PR #{pr_number} "
+        f"(installation_id={installation_id}, sha={head_sha[:8] if head_sha else 'unknown'})"
+    )
 
     return {
         "status": "accepted",

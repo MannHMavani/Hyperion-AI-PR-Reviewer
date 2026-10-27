@@ -14,7 +14,13 @@ from fastapi.testclient import TestClient
 # Add project root to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from src.pr_review_crew.webhook_server import app, _pr_cooldown_cache
+from src.pr_review_crew.webhook_server import (
+    app,
+    _pr_cooldown_cache,
+    _pr_last_reviewed_sha,
+    _pr_target_sha,
+    BoundedLRUCache,
+)
 
 TEST_SECRET = "test_webhook_secret_key_12345"
 
@@ -27,6 +33,8 @@ def setup_environment(monkeypatch):
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
     monkeypatch.setattr("src.pr_review_crew.webhook_server.WEBHOOK_SECRET", TEST_SECRET)
     _pr_cooldown_cache.clear()
+    _pr_last_reviewed_sha.clear()
+    _pr_target_sha.clear()
 
 
 def generate_signature(payload_bytes: bytes, secret: str = TEST_SECRET) -> str:
@@ -312,6 +320,94 @@ async def test_pr_lock_and_concurrency_semaphore():
 
     # Semaphore limit: initialized with 3
     assert _global_review_semaphore._value == 3
+
+
+def test_bounded_lru_cache():
+    """Verify BoundedLRUCache respects maxsize, maintains LRU eviction, and handles cache ops."""
+    cache = BoundedLRUCache(maxsize=3)
+    cache.set("a", "sha_a")
+    cache.set("b", "sha_b")
+    cache.set("c", "sha_c")
+    assert len(cache) == 3
+    assert "a" in cache
+
+    # Access "a" to mark it recently used
+    _ = cache.get("a")
+
+    # Add 4th item -> should evict "b" (oldest unaccessed item)
+    cache.set("d", "sha_d")
+    assert len(cache) == 3
+    assert "b" not in cache
+    assert cache.get("a") == "sha_a"
+    assert cache.get("c") == "sha_c"
+    assert cache.get("d") == "sha_d"
+
+    # Pop and clear
+    assert cache.pop("c") == "sha_c"
+    assert len(cache) == 2
+    cache.clear()
+    assert len(cache) == 0
+
+
+def test_webhook_synchronize_with_new_commit_bypasses_cooldown(monkeypatch):
+    """
+    Pushing a new commit SHA to a PR must immediately trigger a review without
+    being blocked by the 180s cooldown, while duplicate requests for the same SHA are skipped.
+    """
+    called_jobs = []
+
+    def mock_job(repo, pr_num, title):
+        called_jobs.append((repo, pr_num, title))
+
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_pr_review_job", mock_job)
+
+    def make_request(head_sha: str):
+        payload = {
+            "action": "synchronize",
+            "repository": {"full_name": "mannmavani1/MetroPulse"},
+            "pull_request": {
+                "number": 1,
+                "title": "Feature/initial setup",
+                "head": {"sha": head_sha},
+            },
+            "sender": {"login": "mannmavani1"},
+        }
+        body = json.dumps(payload).encode("utf-8")
+        sig = generate_signature(body)
+        headers = {
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "pull_request",
+            "X-Hub-Signature-256": sig,
+        }
+        return client.post("/webhook", content=body, headers=headers)
+
+    # 1. Initial push with commit SHA 'sha_commit_1' -> Accepted (202)
+    res1 = make_request("sha_commit_1")
+    assert res1.status_code == 202
+    assert res1.json()["status"] == "accepted"
+    assert len(called_jobs) == 1
+
+    # 2. Duplicate webhook for the exact same 'sha_commit_1' -> Skipped due to cooldown (200)
+    res2 = make_request("sha_commit_1")
+    assert res2.status_code == 200
+    assert res2.json()["status"] == "skipped"
+    assert "Cooldown active" in res2.json()["reason"]
+    assert len(called_jobs) == 1
+
+    # 3. New commit 'sha_commit_2' pushed within the 180s cooldown window -> Accepted (202)!
+    # Must NOT be blocked by cooldown because head_sha has changed.
+    res3 = make_request("sha_commit_2")
+    assert res3.status_code == 202
+    assert res3.json()["status"] == "accepted"
+    assert len(called_jobs) == 2
+
+    # 4. Duplicate webhook for 'sha_commit_2' -> Skipped due to cooldown (200)
+    res4 = make_request("sha_commit_2")
+    assert res4.status_code == 200
+    assert res4.json()["status"] == "skipped"
+    assert "Cooldown active" in res4.json()["reason"]
+    assert len(called_jobs) == 2
+
 
 
 

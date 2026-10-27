@@ -45,6 +45,6 @@ services:
       - key: MAX_CONCURRENT_REVIEWS
         value: 3
       - key: WEBHOOK_COOLDOWN_SECONDS
-        value: 180
+        value: 30
       - key: LOG_LEVEL
         value: INFO
