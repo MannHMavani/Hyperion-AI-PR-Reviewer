@@ -16,13 +16,18 @@ if str(PROJECT_ROOT) not in sys.path:
 from dotenv import load_dotenv
 load_dotenv(PROJECT_ROOT / ".env")
 
+from typing import Optional
 from src.pr_review_crew.crew import PRReviewCrew
 from src.pr_review_crew.tools.github_diff_tool import GitHubPRDiffTool, PostGitHubCommentTool
 from src.pr_review_crew.tools.local_git_tool import LocalGitDiffTool
-from src.pr_review_crew.schemas import PullRequestReviewOutput
+from src.pr_review_crew.schemas import PullRequestReviewOutput, PRDiffMetadata
 
 
-def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: str) -> str:
+def format_markdown_review(
+    pr_output: PullRequestReviewOutput,
+    pr_identifier: str = "",
+    diff_metadata: Optional[PRDiffMetadata] = None,
+) -> str:
     """Formats the review payload into a stylish, scannable, executive GitHub PR Markdown report."""
     verdict_config = {
         "APPROVE": ("✅", "APPROVE", "Ready to merge", "🟢"),
@@ -145,6 +150,34 @@ def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: st
         lines.append("### 🌟 Engineering Highlights")
         for ph in pr_output.positive_highlights[:3]:
             lines.append(f"- ✨ {ph}")
+        lines.append("")
+
+    # Audit Telemetry & Diff Scope Section
+    if diff_metadata is not None:
+        kb_size = diff_metadata.raw_diff_bytes / 1024.0
+        utilization_pct = min(100.0, (diff_metadata.input_tokens / 1_000_000.0) * 100.0)
+        lines.extend([
+            "<details>",
+            "<summary>🔍 <b>Hyperion Audit Telemetry & Diff Scope</b> (Click to expand)</summary>",
+            "",
+            "| Metric | Measurement | Assessment |",
+            "| :--- | :--- | :--- |",
+            f"| **Files Audited** | `{diff_metadata.changed_files_count} files` | 100% of PR diff evaluated |",
+            f"| **Lines Inspected** | `+{diff_metadata.total_additions} / -{diff_metadata.total_deletions}` | Complete unified git hunks |",
+            f"| **Input Context** | `~{diff_metadata.input_tokens:,} tokens` ({kb_size:.1f} KB) | {utilization_pct:.2f}% of 1M context window |",
+            f"| **Pipeline Latency** | `{diff_metadata.execution_duration_sec:.2f}s` | Non-blocking async execution |",
+            "",
+        ])
+        if diff_metadata.changed_files:
+            lines.append("#### 📂 Inspected File Manifest:")
+            for cf in diff_metadata.changed_files:
+                fname = cf.get("filename", "")
+                adds = cf.get("additions", 0)
+                dels = cf.get("deletions", 0)
+                status = cf.get("status", "modified")
+                lines.append(f"- <code>{fname}</code> (+{adds}, -{dels}, status: <code>{status}</code>)")
+            lines.append("")
+        lines.append("</details>")
         lines.append("")
 
     # Interactive Bot Actions Footer

@@ -555,3 +555,75 @@ def test_process_autofix_job_commits_companion_test(monkeypatch):
     assert "`tests/test_autofix_auth.py`" in updated_comments[0]
     assert "Companion Test 🧪" in updated_comments[0]
 
+
+def test_format_markdown_review_includes_telemetry():
+    """Verify that format_markdown_review cleanly renders the Hyperion Audit Telemetry section."""
+    from src.pr_review_crew.schemas import PullRequestReviewOutput, AgentFixPrompt, PRDiffMetadata
+    from src.pr_review_crew.main import format_markdown_review
+
+    output = PullRequestReviewOutput(
+        pr_summary="Clean and secure PR.",
+        merge_recommendation="APPROVE",
+        confidence_score=98,
+        security_score=100,
+        performance_score=100,
+        issues=[],
+        agent_fix_prompt=AgentFixPrompt(
+            target_files=[],
+            prompt_instructions="No changes needed.",
+            verification_checklist=["Verify CI passes."],
+        ),
+        positive_highlights=["Excellent test coverage."],
+    )
+
+    meta = PRDiffMetadata(
+        total_additions=150,
+        total_deletions=30,
+        changed_files_count=3,
+        changed_files=[
+            {"filename": "src/main.py", "additions": 100, "deletions": 20, "status": "modified"},
+            {"filename": "src/utils.py", "additions": 50, "deletions": 10, "status": "modified"},
+        ],
+        raw_diff_bytes=4096,
+        input_tokens=1024,
+        execution_duration_sec=4.52,
+    )
+
+    markdown = format_markdown_review(output, "octocat/Hello-World PR #42", diff_metadata=meta)
+
+    assert "🔍 <b>Hyperion Audit Telemetry & Diff Scope</b>" in markdown
+    assert "3 files" in markdown
+    assert "+150 / -30" in markdown
+    assert "1,024 tokens" in markdown
+    assert "4.52s" in markdown
+    assert "<code>src/main.py</code>" in markdown
+
+
+def test_pr_review_progress_tracker_updates(monkeypatch):
+    """Verify PRReviewProgressTracker correctly renders steps and updates comments."""
+    from src.pr_review_crew.webhook_server import PRReviewProgressTracker
+
+    posted_bodies = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.update_review_comment",
+        lambda self, repo_name, pr_number, comment_id, review_body, auth_token=None: posted_bodies.append(review_body),
+    )
+
+    tracker = PRReviewProgressTracker("octocat/Hello-World", 42, comment_id=999, min_interval_sec=0.0)
+
+    # Initial render
+    body_initial = tracker.render_body()
+    assert "Review in Progress..." in body_initial
+    assert "⚪ **Fetching PR metadata and git diff hunks**" in body_initial
+
+    # Step 1 update
+    tracker.update_step(0, "✅", "3 files (+150/-30)")
+    assert len(posted_bodies) == 1
+    assert "✅ **Fetching PR metadata and git diff hunks — *3 files (+150/-30)***" in posted_bodies[0]
+
+    # Step 2 update
+    tracker.update_step(1, "🔄", "Taint analysis running...")
+    assert len(posted_bodies) == 2
+    assert "🔄 **Security vulnerability & taint analysis — *Taint analysis running...***" in posted_bodies[1]
+
+

@@ -323,15 +323,19 @@ class PRReviewCrew:
 
     @task
     def security_audit_task(self) -> Task:
-        return Task(
-            config=self.tasks_config["security_audit_task"],
-        )
+        kwargs = {"config": self.tasks_config["security_audit_task"]}
+        cb = getattr(self, "security_callback", None)
+        if cb is not None:
+            kwargs["callback"] = cb
+        return Task(**kwargs)
 
     @task
     def performance_audit_task(self) -> Task:
-        return Task(
-            config=self.tasks_config["performance_audit_task"],
-        )
+        kwargs = {"config": self.tasks_config["performance_audit_task"]}
+        cb = getattr(self, "performance_callback", None)
+        if cb is not None:
+            kwargs["callback"] = cb
+        return Task(**kwargs)
 
     @task
     def synthesis_task(self) -> Task:

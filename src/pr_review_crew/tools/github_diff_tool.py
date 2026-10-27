@@ -16,6 +16,7 @@ from typing import Type, Optional, Dict, List, Any, Tuple, Set
 import httpx
 from pydantic import BaseModel, Field
 from crewai.tools import BaseTool
+from src.pr_review_crew.schemas import PRDiffMetadata
 
 logger = logging.getLogger("pr_review_tools")
 
@@ -83,27 +84,32 @@ def _resolve_token(auth_token: Optional[str] = None) -> Optional[str]:
     return auth_token or os.getenv("GITHUB_TOKEN")
 
 
-async def fetch_github_pr_diff_async(repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> str:
-    """Fetches PR metadata and unified diff asynchronously using httpx.AsyncClient."""
+async def fetch_github_pr_diff_with_metadata_async(
+    repo_name: str, pr_number: int, auth_token: Optional[str] = None
+) -> Tuple[str, PRDiffMetadata]:
+    """Fetches PR metadata and unified diff asynchronously, returning both formatted diff text and PRDiffMetadata."""
     if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
-        return f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
+        err = f"Error: Invalid repository format '{repo_name}'. Expected 'owner/repo'."
+        return err, PRDiffMetadata()
 
     github_token = _resolve_token(auth_token)
     if not github_token:
-        return (
+        err = (
             "Error: GITHUB_TOKEN environment variable is not set and GitHub App token is not available. "
             "Please configure GITHUB_TOKEN or install the GitHub App."
         )
+        return err, PRDiffMetadata()
 
     try:
         async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
             meta_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
             meta_resp = await client.get(meta_url, headers=_get_github_headers(github_token))
             if meta_resp.status_code != 200:
-                return (
+                err = (
                     f"Error fetching GitHub PR #{pr_number} metadata from '{repo_name}': "
                     f"HTTP {meta_resp.status_code} - {meta_resp.text}"
                 )
+                return err, PRDiffMetadata()
             meta = meta_resp.json()
 
             files_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/files"
@@ -135,9 +141,33 @@ async def fetch_github_pr_diff_async(repo_name: str, pr_number: int, auth_token:
                 f"## Changed Files:\n" + "\n".join(files_summary) + "\n\n"
                 f"## Unified Git Diff:\n```diff\n{full_diff}\n```"
             )
-            return output
+
+            diff_metadata = PRDiffMetadata(
+                total_additions=total_additions,
+                total_deletions=total_deletions,
+                changed_files_count=len(files),
+                changed_files=[
+                    {
+                        "filename": f.get("filename", ""),
+                        "additions": f.get("additions", 0),
+                        "deletions": f.get("deletions", 0),
+                        "status": f.get("status", "modified"),
+                    }
+                    for f in files
+                ],
+                raw_diff_bytes=len(full_diff.encode("utf-8")),
+                input_tokens=(len(output) + 3) // 4,
+            )
+            return output, diff_metadata
     except Exception as e:
-        return f"Error fetching GitHub PR #{pr_number} from '{repo_name}': {str(e)}"
+        err = f"Error fetching GitHub PR #{pr_number} from '{repo_name}': {str(e)}"
+        return err, PRDiffMetadata()
+
+
+async def fetch_github_pr_diff_async(repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> str:
+    """Fetches PR metadata and unified diff asynchronously using httpx.AsyncClient."""
+    diff_text, _ = await fetch_github_pr_diff_with_metadata_async(repo_name, pr_number, auth_token=auth_token)
+    return diff_text
 
 
 async def post_or_edit_github_comment_async(
@@ -198,14 +228,14 @@ async def post_initial_review_comment_async(
 
     initial_body = (
         "## ⚡ Hyperion Code Review\n\n"
-        "> ⏳ **Reviewing your changes...**\n"
+        "> ⏳ **Review in Progress...**\n"
         ">\n"
-        "> Running 3 automated audits on this pull request:\n"
-        "> - 🔒 **Security** — Checking for leaked secrets, vulnerabilities & injection risks\n"
-        "> - ⚡ **Performance** — Spotting slow queries, memory leaks & blocking calls\n"
-        "> - 🛠️ **Code Health** — Reviewing architecture, best practices & ready-to-use fixes\n"
+        "> - 🔄 **Step 1/4:** Fetching PR metadata and git diff hunks...\n"
+        "> - ⚪ **Step 2/4:** Security vulnerability & taint analysis\n"
+        "> - ⚪ **Step 3/4:** Algorithmic & database performance audit\n"
+        "> - ⚪ **Step 4/4:** Architectural synthesis & executive verdict\n"
         ">\n"
-        "> ⏱️ *Hang tight! This comment will update automatically once the review is ready.*"
+        "> ⏱️ *Hang tight! Real-time progress updates are streaming directly to this comment.*"
     )
     try:
         async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
@@ -242,14 +272,19 @@ class GitHubPRDiffTool(BaseTool):
     )
     args_schema: Type[BaseModel] = GitHubPRDiffInput
     auth_token: Optional[str] = None
+    last_metadata: Optional[PRDiffMetadata] = None
 
     def _run(self, repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> str:
         tok = auth_token or self.auth_token
-        return _run_async_safely(fetch_github_pr_diff_async(repo_name, pr_number, auth_token=tok))
+        output, meta = _run_async_safely(fetch_github_pr_diff_with_metadata_async(repo_name, pr_number, auth_token=tok))
+        self.last_metadata = meta
+        return output
 
     async def _arun(self, repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> str:
         tok = auth_token or self.auth_token
-        return await fetch_github_pr_diff_async(repo_name, pr_number, auth_token=tok)
+        output, meta = await fetch_github_pr_diff_with_metadata_async(repo_name, pr_number, auth_token=tok)
+        self.last_metadata = meta
+        return output
 
 
 class PostGitHubCommentInput(BaseModel):

@@ -69,3 +69,15 @@ class PullRequestReviewOutput(BaseModel):
         default_factory=list,
         description="Positive engineering practices observed in the PR diff"
     )
+
+
+class PRDiffMetadata(BaseModel):
+    total_additions: int = Field(0, description="Total line additions across PR")
+    total_deletions: int = Field(0, description="Total line deletions across PR")
+    changed_files_count: int = Field(0, description="Total number of changed files")
+    changed_files: List[dict] = Field(default_factory=list, description="List of changed file items with filename, additions, deletions, status")
+    raw_diff_bytes: int = Field(0, description="Byte size of the unified git diff payload")
+    input_tokens: int = Field(0, description="Estimated/native token count of the diff content")
+    execution_duration_sec: float = Field(0.0, description="Total pipeline execution latency in seconds")
+
+

@@ -34,7 +34,7 @@ from src.pr_review_crew.tools.github_diff_tool import (
     parse_valid_diff_lines,
 )
 from src.pr_review_crew.auth.github_app import app_auth_manager
-from src.pr_review_crew.schemas import PullRequestReviewOutput
+from src.pr_review_crew.schemas import PullRequestReviewOutput, PRDiffMetadata
 from src.pr_review_crew.main import format_markdown_review
 
 # Configure structured logging
@@ -238,16 +238,99 @@ async def run_crew_kickoff_in_executor(crew_instance: Any, inputs: dict) -> Any:
     return await loop.run_in_executor(_review_executor, crew_instance.kickoff, inputs)
 
 
+class PRReviewProgressTracker:
+    """
+    Manages live streaming progress updates to the GitHub in-progress review comment.
+    Features:
+    - 4-step structured checklist with status icons (⏳, 🔄, ✅, ⚪).
+    - Throttled updates (minimum 2.0s between calls) to prevent GitHub secondary rate limits.
+    - Graceful error recovery: failure to update progress never interrupts the review pipeline.
+    """
+
+    def __init__(
+        self,
+        repo_name: str,
+        pr_number: int,
+        comment_id: Optional[int],
+        auth_token: Optional[str] = None,
+        min_interval_sec: float = 2.0,
+    ):
+        self.repo_name = repo_name
+        self.pr_number = pr_number
+        self.comment_id = comment_id
+        self.auth_token = auth_token
+        self.min_interval = min_interval_sec
+        self.last_update_time: float = 0.0
+        self.steps = [
+            ("Fetching PR metadata and git diff hunks", "⚪"),
+            ("Security vulnerability & taint analysis", "⚪"),
+            ("Algorithmic & database performance audit", "⚪"),
+            ("Architectural synthesis & executive verdict", "⚪"),
+        ]
+        self._comment_tool = PostGitHubCommentTool(auth_token=auth_token)
+
+    def render_body(self) -> str:
+        lines = [
+            "## ⚡ Hyperion Code Review",
+            "",
+            "> ⏳ **Review in Progress...**",
+            ">",
+        ]
+        for title, status in self.steps:
+            lines.append(f"> - {status} **{title}**")
+        lines.extend([
+            ">",
+            "> ⏱️ *Hang tight! Real-time progress updates are streaming directly to this comment.*",
+        ])
+        return "\n".join(lines)
+
+    def update_step(self, step_idx: int, status_icon: str, detail_text: str = "") -> None:
+        """
+        Updates the specified step (0-indexed) with a status icon (e.g. '🔄', '✅')
+        and optional detail suffix.
+        """
+        if not self.comment_id:
+            return
+
+        now = time.time()
+        elapsed = now - self.last_update_time
+        if elapsed < self.min_interval:
+            time.sleep(self.min_interval - elapsed)
+
+        if 0 <= step_idx < len(self.steps):
+            base_title = self.steps[step_idx][0].split(" — ")[0]
+            if detail_text:
+                new_title = f"{base_title} — *{detail_text}*"
+            else:
+                new_title = base_title
+            self.steps[step_idx] = (new_title, status_icon)
+
+        body = self.render_body()
+        try:
+            self._comment_tool.update_review_comment(
+                repo_name=self.repo_name,
+                pr_number=self.pr_number,
+                comment_id=self.comment_id,
+                review_body=body,
+            )
+            self.last_update_time = time.time()
+            logger.info(f"Updated live progress on {self.repo_name} PR #{self.pr_number} (Step {step_idx + 1}/4: {status_icon})")
+        except Exception as exc:
+            logger.warning(f"Failed to update live progress comment #{self.comment_id}: {exc}")
+
+
 def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, installation_id: Optional[int] = None) -> None:
     """
     Background worker task:
     1. Resolves GitHub App installation token (or falls back to GITHUB_TOKEN).
     2. Posts an initial 'review in progress' comment to the PR.
-    3. Fetches PR unified diff via non-blocking httpx.AsyncClient.
-    4. Runs the multi-agent PRReviewCrew pipeline.
-    5. Formats Pydantic review output into GitHub Markdown.
-    6. Edits the initial comment in-place with the comprehensive review.
+    3. Streams live progress updates as each specialist agent runs.
+    4. Fetches PR unified diff via non-blocking httpx.AsyncClient.
+    5. Runs the multi-agent PRReviewCrew pipeline with task callbacks.
+    6. Formats Pydantic review output into GitHub Markdown with full Audit Telemetry.
+    7. Edits the initial comment in-place with the comprehensive review.
     """
+    start_time = time.perf_counter()
     auth_token = app_auth_manager.get_active_token(installation_id)
     logger.info(
         f"▶️ Starting automated review job for {repo_name} PR #{pr_number}: '{pr_title}' "
@@ -260,10 +343,14 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
     else:
         logger.warning(f"Could not post initial in-progress comment on {repo_name} PR #{pr_number} (comment_id={comment_id})")
 
+    progress = PRReviewProgressTracker(repo_name, pr_number, comment_id, auth_token=auth_token)
+    progress.update_step(0, "🔄", "Contacting GitHub API...")
+
     try:
-        # Step 1: Fetch PR unified diff
+        # Step 1: Fetch PR unified diff & metadata
         diff_tool = GitHubPRDiffTool(auth_token=auth_token)
         diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
+        diff_meta = diff_tool.last_metadata or PRDiffMetadata()
 
         if not diff_content or diff_content.startswith("Error"):
             logger.error(f"Failed to fetch diff for {repo_name} PR #{pr_number}: {diff_content}")
@@ -274,17 +361,32 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
             return
 
         logger.info(f"Successfully retrieved diff for {repo_name} PR #{pr_number} ({len(diff_content)} bytes)")
+        progress.update_step(0, "✅", f"{diff_meta.changed_files_count} files (+{diff_meta.total_additions}/-{diff_meta.total_deletions})")
+        progress.update_step(1, "🔄", "Security Auditor running deep taint analysis...")
 
-        # Step 2: Run PRReviewCrew orchestration
+        # Step 2: Run PRReviewCrew orchestration with task callbacks
         crew_runner = PRReviewCrew()
-        crew_result = crew_runner.crew().kickoff(inputs={"diff_content": diff_content})
 
-        # Step 3: Format review output
+        def on_security_done(task_output):
+            progress.update_step(1, "✅", "Security audit complete")
+            progress.update_step(2, "🔄", "Performance Optimizer evaluating async I/O & query cascades...")
+
+        def on_perf_done(task_output):
+            progress.update_step(2, "✅", "Performance audit complete")
+            progress.update_step(3, "🔄", "Principal Architect synthesizing final review...")
+
+        crew_runner.security_callback = on_security_done
+        crew_runner.performance_callback = on_perf_done
+
+        crew_result = crew_runner.crew().kickoff(inputs={"diff_content": diff_content})
+        diff_meta.execution_duration_sec = time.perf_counter() - start_time
+
+        # Step 3: Format review output with audit telemetry
         pydantic_output = getattr(crew_result, "pydantic", None)
         pr_identifier = f"{repo_name} PR #{pr_number}"
 
         if isinstance(pydantic_output, PullRequestReviewOutput):
-            review_markdown = format_markdown_review(pydantic_output, pr_identifier)
+            review_markdown = format_markdown_review(pydantic_output, pr_identifier, diff_metadata=diff_meta)
         else:
             review_markdown = str(crew_result)
 
