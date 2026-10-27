@@ -277,13 +277,13 @@ async def test_issue_comment_unauthorized_user_rejected(monkeypatch):
 
 @pytest.mark.anyio
 async def test_issue_comment_apply_fixes_command(monkeypatch):
-    """Verify '@hyperion apply-fixes' triggers the auto-fix task."""
+    """Verify '@hyperion-code-review apply-fixes' triggers the auto-fix task."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
 
     payload = {
         "action": "created",
         "issue": {"number": 42, "pull_request": {"url": "https://api.github.com/pulls/42"}},
-        "comment": {"body": "@hyperion apply-fixes", "author_association": "OWNER"},
+        "comment": {"body": "@hyperion-code-review apply-fixes", "author_association": "OWNER"},
         "repository": {"full_name": "octocat/Hello-World"},
         "sender": {"login": "octocat"},
     }
@@ -310,7 +310,7 @@ async def test_issue_comment_apply_fixes_command(monkeypatch):
 
 @pytest.mark.anyio
 async def test_issue_comment_review_command(monkeypatch):
-    """Verify '@hyperion review' clears cooldown and queues review."""
+    """Verify '@hyperion-code-review review' clears cooldown and queues review."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
 
     # Set active cooldown
@@ -320,7 +320,7 @@ async def test_issue_comment_review_command(monkeypatch):
     payload = {
         "action": "created",
         "issue": {"number": 42, "title": "Test PR", "pull_request": {"url": "https://api.github.com/pulls/42"}},
-        "comment": {"body": "@hyperion review", "author_association": "MEMBER"},
+        "comment": {"body": "@hyperion-code-review review", "author_association": "MEMBER"},
         "repository": {"full_name": "octocat/Hello-World"},
         "sender": {"login": "octocat"},
     }
@@ -348,13 +348,13 @@ async def test_issue_comment_review_command(monkeypatch):
 
 @pytest.mark.anyio
 async def test_issue_comment_explain_command(monkeypatch):
-    """Verify '@hyperion explain <query>' parses query and queues explanation job."""
+    """Verify '@hyperion-code-review explain <query>' parses query and queues explanation job."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
 
     payload = {
         "action": "created",
         "issue": {"number": 42, "pull_request": {"url": "https://api.github.com/pulls/42"}},
-        "comment": {"body": "@hyperion explain why is this an SSRF risk?", "author_association": "COLLABORATOR"},
+        "comment": {"body": "@hyperion-code-review explain why is this an SSRF risk?", "author_association": "COLLABORATOR"},
         "repository": {"full_name": "octocat/Hello-World"},
         "sender": {"login": "octocat"},
     }
@@ -376,6 +376,61 @@ async def test_issue_comment_explain_command(monkeypatch):
     data = resp.json()
     assert data["status"] == "accepted"
     assert data["command"] == "explain"
+
+
+@pytest.mark.anyio
+async def test_issue_comment_legacy_and_unrecognized_command(monkeypatch):
+    """Verify legacy @hyperion syntax still works, and invalid command returns helpful guide."""
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
+
+    # Legacy syntax
+    legacy_payload = {
+        "action": "created",
+        "issue": {"number": 42, "pull_request": {"url": "https://api.github.com/pulls/42"}},
+        "comment": {"body": "@hyperion apply-fixes", "author_association": "OWNER"},
+        "repository": {"full_name": "octocat/Hello-World"},
+        "sender": {"login": "octocat"},
+    }
+    body_bytes = json.dumps(legacy_payload).encode("utf-8")
+    sig = create_signature(body_bytes, TEST_SECRET)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/webhook",
+            content=body_bytes,
+            headers={
+                "X-GitHub-Event": "issue_comment",
+                "X-Hub-Signature-256": sig,
+                "Content-Type": "application/json",
+            },
+        )
+    assert resp.status_code == 202
+    assert resp.json()["command"] == "apply-fixes"
+
+    # Unrecognized command
+    unrec_payload = {
+        "action": "created",
+        "issue": {"number": 42, "pull_request": {"url": "https://api.github.com/pulls/42"}},
+        "comment": {"body": "@hyperion-code-review invalid-action", "author_association": "OWNER"},
+        "repository": {"full_name": "octocat/Hello-World"},
+        "sender": {"login": "octocat"},
+    }
+    body_bytes2 = json.dumps(unrec_payload).encode("utf-8")
+    sig2 = create_signature(body_bytes2, TEST_SECRET)
+
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp2 = await client.post(
+            "/webhook",
+            content=body_bytes2,
+            headers={
+                "X-GitHub-Event": "issue_comment",
+                "X-Hub-Signature-256": sig2,
+                "Content-Type": "application/json",
+            },
+        )
+    assert resp2.status_code == 200
+    assert "Unrecognized @hyperion-code-review command" in resp2.json()["reason"]
 
 
 def test_determine_companion_test_path():
@@ -475,6 +530,7 @@ def test_process_autofix_job_commits_companion_test(monkeypatch):
         "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.get_pr_details",
         lambda self, repo, pr: {
             "head_ref": "feature/fix-auth",
+            "head_sha": "commit_head_123456",
             "head_repo": "octocat/Hello-World",
             "base_ref": "develop",
         },
@@ -523,6 +579,32 @@ def test_process_autofix_job_commits_companion_test(monkeypatch):
             return MockCrew()
 
     monkeypatch.setattr("src.pr_review_crew.webhook_server.PRReviewCrew", MockCrewRunner)
+
+    # Mock branch creation
+    branches_created = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.create_branch",
+        lambda self, repo_name, branch_name, from_sha, auth_token=None: (
+            branches_created.append({"repo": repo_name, "branch": branch_name, "from_sha": from_sha})
+            or {"success": True, "branch": branch_name, "sha": from_sha}
+        ),
+    )
+
+    # Mock PR creation
+    prs_created = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.create_pull_request",
+        lambda self, repo_name, title, head_branch, base_branch, body="", draft=False, auth_token=None: (
+            prs_created.append({
+                "repo": repo_name,
+                "title": title,
+                "head": head_branch,
+                "base": base_branch,
+                "body": body,
+            })
+            or {"success": True, "pr_number": 99, "pr_url": f"https://github.com/{repo_name}/pull/99", "title": title}
+        ),
+    )
 
     # Mock fetching file content: source file exists, test file does not exist yet
     def mock_get_file(repo, file_path, ref):
@@ -573,21 +655,174 @@ def test_process_autofix_job_commits_companion_test(monkeypatch):
     # Execute Autofix Job
     process_autofix_job(repo_name="octocat/Hello-World", pr_number=42, requester="octocat")
 
-    # Assert 2 commits were made: source fix and companion unit test
+    # Assert branch was created targeting head_sha
+    assert len(branches_created) == 1
+    assert branches_created[0]["branch"] == "hyperion/fixes-pr-42"
+    assert branches_created[0]["from_sha"] == "commit_head_123456"
+
+    # Assert 2 commits were made to the remediation branch
     assert len(commits_made) == 2
     assert commits_made[0]["file_path"] == "src/auth.py"
     assert commits_made[0]["blob_sha"] == "sha_source_123"
-    assert commits_made[0]["branch"] == "feature/fix-auth"
+    assert commits_made[0]["branch"] == "hyperion/fixes-pr-42"
 
     assert commits_made[1]["file_path"] == "tests/test_autofix_auth.py"
     assert commits_made[1]["blob_sha"] is None  # New file creation!
-    assert commits_made[1]["branch"] == "feature/fix-auth"
+    assert commits_made[1]["branch"] == "hyperion/fixes-pr-42"
 
-    # Assert PR status comment was updated with both files
+    # Assert Pull Request was created targeting developer's head_ref
+    assert len(prs_created) == 1
+    assert prs_created[0]["head"] == "hyperion/fixes-pr-42"
+    assert prs_created[0]["base"] == "feature/fix-auth"
+    assert "PR #42" in prs_created[0]["title"]
+
+    # Assert PR status comment was updated with link to the newly created remediation PR
     assert len(updated_comments) == 1
+    assert "PR #99" in updated_comments[0]
+    assert "https://github.com/octocat/Hello-World/pull/99" in updated_comments[0]
     assert "`src/auth.py`" in updated_comments[0]
     assert "`tests/test_autofix_auth.py`" in updated_comments[0]
     assert "Companion Test 🧪" in updated_comments[0]
+
+
+def test_process_autofix_job_bundles_multiple_files_into_single_pr(monkeypatch):
+    """Verify that fixes and companion tests across multiple distinct files are bundled into exactly 1 PR."""
+    from src.pr_review_crew.webhook_server import process_autofix_job
+    from src.pr_review_crew.schemas import PullRequestReviewOutput, CodeIssue, AgentFixPrompt
+
+    # Mock PR Details
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.get_pr_details",
+        lambda self, repo, pr: {
+            "head_ref": "feature/multi-fix",
+            "head_sha": "commit_multi_123",
+            "head_repo": "octocat/Hello-World",
+            "base_ref": "main",
+        },
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.post_initial_review_comment",
+        lambda self, repo, pr: 1234,
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.GitHubPRDiffTool._run",
+        lambda self, repo_name, pr_number: "diff --git a/src/a.py b/src/a.py\n+pass\ndiff --git a/src/b.py b/src/b.py\n+pass",
+    )
+
+    # 2 issues in 2 different files
+    class MockCrewResult:
+        pydantic = PullRequestReviewOutput(
+            pr_summary="Multiple issues found",
+            security_score=60,
+            performance_score=70,
+            confidence_score=90,
+            merge_recommendation="REQUEST_CHANGES",
+            issues=[
+                CodeIssue(
+                    file_path="src/a.py",
+                    line_number=2,
+                    category="SECURITY",
+                    severity="HIGH",
+                    title="Issue A",
+                    exploit_or_impact="Impact A",
+                    suggested_fix="fixed_a = True",
+                ),
+                CodeIssue(
+                    file_path="src/b.py",
+                    line_number=10,
+                    category="LOGIC",
+                    severity="MEDIUM",
+                    title="Issue B",
+                    exploit_or_impact="Impact B",
+                    suggested_fix="fixed_b = True",
+                ),
+            ],
+            agent_fix_prompt=AgentFixPrompt(
+                prompt_instructions="Fix both",
+                verification_checklist=["Check A", "Check B"],
+            ),
+        )
+
+    class MockCrewRunner:
+        def crew(self):
+            class MockCrew:
+                def kickoff(self, inputs):
+                    return MockCrewResult()
+            return MockCrew()
+
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.PRReviewCrew", MockCrewRunner)
+
+    branches_created = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.create_branch",
+        lambda self, repo_name, branch_name, from_sha, auth_token=None: (
+            branches_created.append({"repo": repo_name, "branch": branch_name, "from_sha": from_sha})
+            or {"success": True, "branch": branch_name, "sha": from_sha}
+        ),
+    )
+
+    prs_created = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.create_pull_request",
+        lambda self, repo_name, title, head_branch, base_branch, body="", draft=False, auth_token=None: (
+            prs_created.append({
+                "repo": repo_name,
+                "title": title,
+                "head": head_branch,
+                "base": base_branch,
+                "body": body,
+            })
+            or {"success": True, "pr_number": 200, "pr_url": f"https://github.com/{repo_name}/pull/200", "title": title}
+        ),
+    )
+
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.get_file_content_and_sha",
+        lambda self, repo, file_path, ref: ("# old content\n", "sha_123"),
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.webhook_server.generate_patched_file_content",
+        lambda file_path, original_content, issues: f"# patched {file_path}\n",
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.webhook_server.generate_companion_unit_test",
+        lambda file_path, original_content, patched_content, issues, existing_test_content=None: f"# test for {file_path}\n",
+    )
+
+    commits_made = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.commit_file_to_branch",
+        lambda self, repo_name, branch, file_path, new_content, blob_sha=None, message="": (
+            commits_made.append({"file": file_path, "branch": branch})
+            or {"success": True, "commit_sha": f"sha_{len(commits_made)}"}
+        ),
+    )
+
+    updated_comments = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.update_review_comment",
+        lambda self, repo, pr, comment_id, body: updated_comments.append(body),
+    )
+
+    process_autofix_job(repo_name="octocat/Hello-World", pr_number=77, requester="octocat")
+
+    # Verify: Exactly 1 branch created
+    assert len(branches_created) == 1
+    assert branches_created[0]["branch"] == "hyperion/fixes-pr-77"
+
+    # Verify: 4 commits made (2 source files + 2 companion test files) all on hyperion/fixes-pr-77
+    assert len(commits_made) == 4
+    for c in commits_made:
+        assert c["branch"] == "hyperion/fixes-pr-77"
+
+    # Verify: Exactly 1 Pull Request was opened for all files
+    assert len(prs_created) == 1
+    assert prs_created[0]["head"] == "hyperion/fixes-pr-77"
+    assert prs_created[0]["base"] == "feature/multi-fix"
+    assert "PR #77" in prs_created[0]["title"]
+    assert "`src/a.py`" in prs_created[0]["body"]
+    assert "`src/b.py`" in prs_created[0]["body"]
+
 
 
 def test_format_markdown_review_includes_telemetry():
@@ -659,5 +894,129 @@ def test_pr_review_progress_tracker_updates(monkeypatch):
     tracker.update_step(1, "🔄", "Taint analysis running...")
     assert len(posted_bodies) == 2
     assert "🔄 **Security vulnerability & taint analysis — *Taint analysis running...***" in posted_bodies[1]
+
+
+@pytest.mark.anyio
+async def test_create_branch_async_success_and_fallback(monkeypatch):
+    """Verify create_branch_async handles creation and 422 fallback update."""
+    from src.pr_review_crew.tools.github_diff_tool import create_branch_async
+    monkeypatch.setenv("GITHUB_TOKEN", "mock_token")
+
+    # Case 1: 201 Created
+    async def mock_post_201(self, url, headers=None, json=None):
+        class MockResp:
+            status_code = 201
+            def json(self):
+                return {"ref": json.get("ref"), "object": {"sha": json.get("sha")}}
+        return MockResp()
+
+    import httpx
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_201)
+
+    res = await create_branch_async("octocat/Hello-World", "hyperion/fixes-pr-10", "sha123")
+    assert res["success"] is True
+    assert res["branch"] == "hyperion/fixes-pr-10"
+
+    # Case 2: 422 Existing -> Patch
+    patch_called = False
+    async def mock_post_422(self, url, headers=None, json=None):
+        class MockResp:
+            status_code = 422
+            text = "Reference already exists"
+        return MockResp()
+
+    async def mock_patch_200(self, url, headers=None, json=None):
+        nonlocal patch_called
+        patch_called = True
+        class MockResp:
+            status_code = 200
+            def json(self):
+                return {"ref": "refs/heads/hyperion/fixes-pr-10", "object": {"sha": json.get("sha")}}
+        return MockResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_422)
+    monkeypatch.setattr(httpx.AsyncClient, "patch", mock_patch_200)
+
+    res_patch = await create_branch_async("octocat/Hello-World", "hyperion/fixes-pr-10", "sha456")
+    assert res_patch["success"] is True
+    assert patch_called is True
+    assert res_patch["sha"] == "sha456"
+
+
+@pytest.mark.anyio
+async def test_create_pull_request_async_success_and_fallback(monkeypatch):
+    """Verify create_pull_request_async handles creation and 422 fallback for existing open PR."""
+    from src.pr_review_crew.tools.github_diff_tool import create_pull_request_async
+    monkeypatch.setenv("GITHUB_TOKEN", "mock_token")
+
+    # Case 1: 201 Created
+    async def mock_post_201(self, url, headers=None, json=None):
+        class MockResp:
+            status_code = 201
+            def json(self):
+                return {"number": 101, "html_url": "https://github.com/octocat/Hello-World/pull/101", "title": json.get("title")}
+        return MockResp()
+
+    import httpx
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_201)
+
+    res = await create_pull_request_async(
+        repo_name="octocat/Hello-World",
+        title="[Hyperion Fixes] PR #10",
+        head_branch="hyperion/fixes-pr-10",
+        base_branch="feature/login",
+        body="Fix details",
+    )
+    assert res["success"] is True
+    assert res["pr_number"] == 101
+
+    # Case 2: 422 Already exists -> looks up open PRs and returns it
+    async def mock_post_422(self, url, headers=None, json=None):
+        class MockResp:
+            status_code = 422
+            text = "A pull request already exists for octocat:hyperion/fixes-pr-10."
+        return MockResp()
+
+    async def mock_get_open_prs(self, url, headers=None):
+        class MockResp:
+            status_code = 200
+            def json(self):
+                return [
+                    {
+                        "number": 101,
+                        "html_url": "https://github.com/octocat/Hello-World/pull/101",
+                        "title": "Old title",
+                        "head": {"ref": "hyperion/fixes-pr-10"},
+                        "base": {"ref": "feature/login"},
+                    }
+                ]
+        return MockResp()
+
+    patch_called = False
+    async def mock_patch_pr(self, url, headers=None, json=None):
+        nonlocal patch_called
+        patch_called = True
+        class MockResp:
+            status_code = 200
+            def json(self):
+                return {}
+        return MockResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post_422)
+    monkeypatch.setattr(httpx.AsyncClient, "get", mock_get_open_prs)
+    monkeypatch.setattr(httpx.AsyncClient, "patch", mock_patch_pr)
+
+    res_existing = await create_pull_request_async(
+        repo_name="octocat/Hello-World",
+        title="Updated [Hyperion Fixes] PR #10",
+        head_branch="hyperion/fixes-pr-10",
+        base_branch="feature/login",
+        body="Updated fix details",
+    )
+    assert res_existing["success"] is True
+    assert res_existing["pr_number"] == 101
+    assert res_existing.get("already_exists") is True
+    assert patch_called is True
+
 
 
