@@ -44,6 +44,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("pr_review_webhook")
+logging.getLogger("crewai.llms.base_llm").setLevel(logging.ERROR)
 
 from contextlib import asynccontextmanager
 
