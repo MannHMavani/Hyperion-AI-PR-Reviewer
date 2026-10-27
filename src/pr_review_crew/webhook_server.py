@@ -392,6 +392,101 @@ def generate_patched_file_content(file_path: str, original_content: str, issues:
     return patched
 
 
+def determine_companion_test_path(source_file_path: str) -> Optional[str]:
+    """
+    Determines an idiomatic companion test file path for a modified source file.
+    Returns None if the source file is already a test, documentation, or non-code file.
+    """
+    clean = source_file_path.strip().replace("\\", "/")
+    parts = clean.split("/")
+    filename = parts[-1]
+    name_without_ext, ext = os.path.splitext(filename)
+    ext_lower = ext.lower()
+
+    if ext_lower not in {".py", ".js", ".ts", ".jsx", ".tsx", ".go"}:
+        return None
+
+    if "test" in filename.lower() or "tests" in parts or "spec" in filename.lower():
+        return None
+
+    if ext_lower == ".py":
+        return f"tests/test_autofix_{name_without_ext}.py"
+    elif ext_lower in {".js", ".ts", ".jsx", ".tsx"}:
+        return f"tests/test_autofix_{name_without_ext}.test{ext_lower}"
+    elif ext_lower == ".go":
+        return f"{os.path.dirname(clean)}/{name_without_ext}_autofix_test.go" if os.path.dirname(clean) else f"{name_without_ext}_autofix_test.go"
+
+    return None
+
+
+def generate_companion_unit_test(
+    file_path: str,
+    original_content: str,
+    patched_content: str,
+    issues: list,
+    existing_test_content: Optional[str] = None,
+) -> Optional[str]:
+    """
+    Generates or updates a focused companion unit test suite verifying the fixes applied to file_path.
+    Validates Python test files with AST parsing to guarantee zero syntax errors.
+    """
+    from crewai import LLM
+    issues_summary = "\n".join([
+        f"- Line {getattr(i, 'line_number', '?')}: [{getattr(i, 'severity', 'HIGH')}] {getattr(i, 'title', '')}\n"
+        f"  Impact: {getattr(i, 'exploit_or_impact', '')}\n"
+        f"  Suggested Fix:\n{getattr(i, 'suggested_fix', '')}"
+        for i in issues
+    ])
+
+    prompt = (
+        f"You are Hyperion's automated QA & Security Verification Engine.\n"
+        f"A code patch was just applied to '{file_path}' to remediate the following security/performance issues:\n\n"
+        f"### RESOLVED ISSUES:\n{issues_summary}\n\n"
+        f"### PATCHED SOURCE CODE ({file_path}):\n```\n{patched_content[:8000]}\n```\n\n"
+    )
+    if existing_test_content:
+        prompt += f"### EXISTING COMPANION TEST CONTENT:\n```\n{existing_test_content[:4000]}\n```\n\n"
+        prompt += "Update the existing companion test to add new test cases verifying the remediated flaws.\n"
+    else:
+        prompt += (
+            f"Generate a concise, self-contained companion test suite using pytest.\n"
+            f"Objectives:\n"
+            f"1. VULNERABILITY REPRODUCTION & REGRESSION ASSERTION: Include test cases specifically asserting that the vulnerability/bottleneck is neutralized (e.g., malicious inputs like SQLi, SSRF, path traversal '../', or bad bounds are safely rejected or handled).\n"
+            f"2. HAPPY-PATH INVARIANT: Assert that legitimate, valid inputs continue to function as expected without regression.\n"
+            f"3. ISOLATED & HERMETIC: Mock any external network, file I/O, or database calls using unittest.mock or pytest fixtures so the test executes instantly in CI without external dependencies.\n"
+        )
+    prompt += (
+        f"\nCRITICAL RULES:\n"
+        f"1. Return ONLY the raw, executable Python test code.\n"
+        f"2. Do NOT wrap your response in markdown code blocks or backticks.\n"
+        f"3. Ensure the test code has valid imports and syntax with zero compilation errors."
+    )
+
+    try:
+        model_name = os.getenv("SYNTH_AGENT_MODEL", "gemini/gemini-2.5-flash")
+        llm = LLM(model=model_name)
+        test_code = llm.call(prompt).strip()
+
+        if test_code.startswith("```"):
+            first_newline = test_code.find("\n")
+            if first_newline != -1:
+                test_code = test_code[first_newline + 1:]
+        if test_code.endswith("```"):
+            test_code = test_code[:-3].rstrip()
+
+        if file_path.endswith(".py"):
+            import ast
+            try:
+                ast.parse(test_code)
+            except SyntaxError as e:
+                logger.warning(f"Generated companion test for {file_path} failed AST check: {e}")
+                return None
+        return test_code
+    except Exception as exc:
+        logger.exception(f"Failed to generate companion test for {file_path}: {exc}")
+        return None
+
+
 def process_explain_job(repo_name: str, pr_number: int, query: str, requester: str, installation_id: Optional[int] = None) -> None:
     """Answers developer questions about the PR review findings using LLM."""
     auth_token = app_auth_manager.get_active_token(installation_id)
@@ -428,7 +523,7 @@ def process_explain_job(repo_name: str, pr_number: int, query: str, requester: s
 def process_autofix_job(repo_name: str, pr_number: int, requester: str, installation_id: Optional[int] = None) -> None:
     """
     Applies recommended code fixes directly to the PR's current feature branch (head.ref).
-    Does NOT open a new PR. Commits directly to the existing PR branch.
+    Does NOT open a new PR. Commits directly to the existing PR branch, accompanied by companion unit tests.
     """
     auth_token = app_auth_manager.get_active_token(installation_id)
     logger.info(f"🛠️ Starting Auto-Fix job for {repo_name} PR #{pr_number} requested by @{requester}")
@@ -514,17 +609,44 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
             )
 
             if commit_res.get("success"):
-                committed_files.append((file_path, commit_res.get("commit_sha", "")[:7]))
+                committed_files.append((file_path, commit_res.get("commit_sha", "")[:7], "Source Fix 🛠️"))
+
+                # Generate companion unit test
+                test_file_path = determine_companion_test_path(file_path)
+                if test_file_path:
+                    existing_test_data = comment_tool.get_file_content_and_sha(head_repo, test_file_path, head_ref)
+                    existing_test_content = existing_test_data[0] if existing_test_data else None
+                    existing_test_sha = existing_test_data[1] if existing_test_data else None
+
+                    companion_test_code = generate_companion_unit_test(
+                        file_path=file_path,
+                        original_content=original_content,
+                        patched_content=updated_content,
+                        issues=issues,
+                        existing_test_content=existing_test_content,
+                    )
+
+                    if companion_test_code:
+                        test_commit_res = comment_tool.commit_file_to_branch(
+                            repo_name=head_repo,
+                            branch=head_ref,
+                            file_path=test_file_path,
+                            new_content=companion_test_code,
+                            blob_sha=existing_test_sha,
+                            message=f"test(hyperion): add companion regression tests for {file_path}",
+                        )
+                        if test_commit_res.get("success"):
+                            committed_files.append((test_file_path, test_commit_res.get("commit_sha", "")[:7], "Companion Test 🧪"))
 
         # 7. Post final confirmation comment
         if committed_files:
-            summary_lines = "\n".join([f"- `{f}` (commit: `{sha}`)" for f, sha in committed_files])
+            summary_lines = "\n".join([f"- `{f}` (commit: `{sha}`) — *{role}*" for f, sha, role in committed_files])
             final_body = (
-                f"## ⚡ Hyperion Code Review · Fixes Applied\n\n"
+                f"## ⚡ Hyperion Code Review · Fixes & Companion Tests Applied\n\n"
                 f"✅ **Successfully committed fixes directly to branch `{head_ref}`!**\n\n"
-                f"### 🛠️ Updated Files:\n"
+                f"### 🛠️ Updated Files & Test Suites:\n"
                 f"{summary_lines}\n\n"
-                f"> 💡 *The pull request diff has been automatically updated with these changes.*"
+                f"> 💡 *The pull request diff and automated CI tests have been updated with these companion verification tests.*"
             )
         else:
             final_body = f"## ⚡ Hyperion Code Review · Auto-Fix\n\n❌ **Could not apply fixes.** Files could not be updated on `{head_ref}`."

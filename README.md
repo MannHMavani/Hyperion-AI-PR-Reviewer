@@ -131,28 +131,29 @@ To ensure Hyperion can authenticate incoming webhooks and post reviews back to G
 
 ```mermaid
 flowchart TD
-    GH[GitHub Pull Request Event] -->|HTTPS POST| RENDER["Render Cloud Service\n(https://hyperion-u8vc.onrender.com)"]
-    RENDER -->|1. HMAC-SHA256 Auth| VAL{Valid Signature?}
-    VAL -- No --> REJ[401 / 403 Rejected]
-    VAL -- Yes --> DEDUP{Within 3-min Cooldown?}
-    DEDUP -- Yes --> SKP[200 Skipped: Cooldown Active]
-    DEDUP -- No --> INIT["Post Initial Comment\n('Reviewing your changes...')"]
+    GH["GitHub Pull Request Event"] -->|HTTPS POST| RENDER["Render Cloud Web Service"]
+    RENDER -->|1. HMAC-SHA256 Auth| VAL{"Valid Signature?"}
+    VAL -- No --> REJ["401 / 403 Rejected"]
+    VAL -- Yes --> DEDUP{"Within 3-min Cooldown?"}
+    DEDUP -- Yes --> SKP["200 Skipped: Cooldown Active"]
+    DEDUP -- No --> INIT["Post Initial In-Progress Comment"]
     
-    INIT --> CONCUR["Concurrency Control\n(asyncio.Semaphore(3) & Per-PR Lock)"]
-    CONCUR --> DIFF["Fetch PR Diff via Async HTTPS\n(PinningTransport SSRF Defense)"]
-    
+    INIT --> CONCUR["Concurrency Control: Semaphore and Lock"]
+    CONCUR --> DIFF["Fetch PR Diff via PinningTransport SSRF Defense"]
     DIFF --> CREW["CrewAI Multi-Agent Pipeline"]
-    subgraph Multi-Agent Review Triad
-        SEC[🔒 Security Auditor\nOWASP, SSRF, Auth, Secrets]
-        PERF[⚡ Performance Optimizer\nN+1 Queries, Event-Loop, Leaks]
-        LEAD[🏛️ Principal Architect\nSynthesis, Health Scores, Fix Prompt]
+    
+    subgraph Triad [Multi-Agent Review Triad]
+        SEC["🔒 Security Auditor: OWASP, SSRF, Auth"]
+        PERF["⚡ Performance Optimizer: Bottlenecks, Loops"]
+        LEAD["🏛️ Principal Architect: Health Scores and Fixes"]
         SEC --> LEAD
         PERF --> LEAD
     end
-    CREW --> Multi-Agent Review Triad
     
-    LEAD --> EDIT["Edit Initial Comment In-Place\n(Comprehensive Markdown Report)"]
-    EDIT --> GH_COMM[GitHub PR Comments]
+    CREW --> SEC
+    CREW --> PERF
+    LEAD --> EDIT["Edit Initial Comment In-Place"]
+    EDIT --> GH_COMM["GitHub PR Review and Comments"]
 ```
 
 ### Key Security Defenses:
