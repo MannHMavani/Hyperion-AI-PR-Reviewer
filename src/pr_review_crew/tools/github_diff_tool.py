@@ -390,6 +390,43 @@ class PostGitHubCommentTool(BaseTool):
             )
         )
 
+    def create_branch(
+        self,
+        repo_name: str,
+        branch_name: str,
+        from_sha: str,
+        auth_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronously creates or updates a branch pointing to from_sha."""
+        tok = auth_token or self.auth_token
+        return _run_async_safely(
+            create_branch_async(repo_name=repo_name, branch_name=branch_name, from_sha=from_sha, auth_token=tok)
+        )
+
+    def create_pull_request(
+        self,
+        repo_name: str,
+        title: str,
+        head_branch: str,
+        base_branch: str,
+        body: str = "",
+        draft: bool = False,
+        auth_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronously creates a new Pull Request targeting base_branch."""
+        tok = auth_token or self.auth_token
+        return _run_async_safely(
+            create_pull_request_async(
+                repo_name=repo_name,
+                title=title,
+                head_branch=head_branch,
+                base_branch=base_branch,
+                body=body,
+                draft=draft,
+                auth_token=tok,
+            )
+        )
+
 
 async def get_pr_details_async(repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Fetches PR metadata including head branch ref, commit SHA, and base branch."""
@@ -576,6 +613,139 @@ async def commit_file_to_branch_async(
                 return {"success": False, "error": f"HTTP {resp.status_code} - {resp.text}"}
     except Exception as exc:
         logger.error(f"Exception committing {file_path} to {branch}: {exc}")
+        return {"success": False, "error": str(exc)}
+
+
+async def create_branch_async(
+    repo_name: str,
+    branch_name: str,
+    from_sha: str,
+    auth_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Creates a new git branch in repo_name pointing to from_sha.
+    If the branch already exists, updates it to point to from_sha.
+    Returns {"success": True, "branch": branch_name} or {"success": False, "error": str}.
+    """
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
+
+    github_token = _resolve_token(auth_token)
+    if not github_token:
+        return {"success": False, "error": "No GitHub authentication token available."}
+
+    clean_branch = branch_name.removeprefix("refs/heads/")
+    ref_path = f"refs/heads/{clean_branch}"
+
+    try:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
+            url = f"https://api.github.com/repos/{repo_name}/git/refs"
+            payload = {"ref": ref_path, "sha": from_sha}
+            resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
+            if resp.status_code == 201:
+                logger.info(f"Successfully created branch '{clean_branch}' in {repo_name} from {from_sha[:8]}")
+                return {"success": True, "branch": clean_branch, "sha": from_sha}
+            elif resp.status_code == 422:
+                # Branch might already exist -> update reference
+                patch_url = f"https://api.github.com/repos/{repo_name}/git/refs/heads/{clean_branch}"
+                patch_resp = await client.patch(
+                    patch_url,
+                    headers=_get_github_headers(github_token),
+                    json={"sha": from_sha, "force": True},
+                )
+                if patch_resp.status_code in (200, 201):
+                    logger.info(f"Updated existing branch '{clean_branch}' in {repo_name} to {from_sha[:8]}")
+                    return {"success": True, "branch": clean_branch, "sha": from_sha}
+                else:
+                    err = f"Failed to update existing branch '{clean_branch}': HTTP {patch_resp.status_code} - {patch_resp.text}"
+                    logger.error(err)
+                    return {"success": False, "error": err}
+            else:
+                err = f"Failed to create branch '{clean_branch}': HTTP {resp.status_code} - {resp.text}"
+                logger.error(err)
+                return {"success": False, "error": err}
+    except Exception as exc:
+        logger.error(f"Exception creating branch '{clean_branch}' in {repo_name}: {exc}")
+        return {"success": False, "error": str(exc)}
+
+
+async def create_pull_request_async(
+    repo_name: str,
+    title: str,
+    head_branch: str,
+    base_branch: str,
+    body: str = "",
+    draft: bool = False,
+    auth_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Creates a new Pull Request on repo_name from head_branch targeting base_branch.
+    If a PR already exists between these branches, returns the existing PR.
+    Returns {"success": True, "pr_number": int, "pr_url": str, "title": str} or {"success": False, "error": str}.
+    """
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
+
+    github_token = _resolve_token(auth_token)
+    if not github_token:
+        return {"success": False, "error": "No GitHub authentication token available."}
+
+    clean_head = head_branch.removeprefix("refs/heads/")
+    clean_base = base_branch.removeprefix("refs/heads/")
+
+    try:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
+            url = f"https://api.github.com/repos/{repo_name}/pulls"
+            payload = {
+                "title": title,
+                "head": clean_head,
+                "base": clean_base,
+                "body": body,
+                "draft": draft,
+            }
+            resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
+            if resp.status_code in (200, 201):
+                data = resp.json()
+                logger.info(f"Successfully created PR #{data.get('number')} on {repo_name} ({clean_head} -> {clean_base})")
+                return {
+                    "success": True,
+                    "pr_number": data.get("number"),
+                    "pr_url": data.get("html_url", ""),
+                    "title": data.get("title", ""),
+                }
+            elif resp.status_code == 422:
+                # Check if a PR already exists for this head/base pair
+                list_url = f"https://api.github.com/repos/{repo_name}/pulls?state=open"
+                list_resp = await client.get(list_url, headers=_get_github_headers(github_token))
+                if list_resp.status_code == 200:
+                    for pr_item in list_resp.json():
+                        pr_head = pr_item.get("head", {}).get("ref", "")
+                        pr_base = pr_item.get("base", {}).get("ref", "")
+                        if pr_head == clean_head and pr_base == clean_base:
+                            logger.info(f"Found existing open PR #{pr_item.get('number')} for {clean_head} -> {clean_base}")
+                            if body:
+                                patch_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_item.get('number')}"
+                                await client.patch(
+                                    patch_url,
+                                    headers=_get_github_headers(github_token),
+                                    json={"body": body, "title": title},
+                                )
+                            return {
+                                "success": True,
+                                "pr_number": pr_item.get("number"),
+                                "pr_url": pr_item.get("html_url", ""),
+                                "title": pr_item.get("title", ""),
+                                "already_exists": True,
+                            }
+                err = f"Failed to create PR ({clean_head} -> {clean_base}): HTTP {resp.status_code} - {resp.text}"
+                logger.error(err)
+                return {"success": False, "error": err}
+            else:
+                err = f"Failed to create PR ({clean_head} -> {clean_base}): HTTP {resp.status_code} - {resp.text}"
+                logger.error(err)
+                return {"success": False, "error": err}
+    except Exception as exc:
+        logger.error(f"Exception creating PR on {repo_name}: {exc}")
         return {"success": False, "error": str(exc)}
 
 

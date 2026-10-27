@@ -39,7 +39,7 @@ Anyone—friends, teammates, or open-source collaborators—can add Hyperion to 
 5. Click **Save / Install**.
 
 That's it! 🎉  
-On your next pull request, Hyperion will automatically authenticate using ephemeral, repository-scoped Installation Access Tokens, post initial comments, submit inline diff annotations, and listen for interactive `@hyperion` commands.
+On your next pull request, Hyperion will automatically authenticate using ephemeral, repository-scoped Installation Access Tokens, post initial comments, submit inline diff annotations, and listen for interactive `@hyperion-code-review` commands.
 
 ---
 
@@ -67,7 +67,7 @@ Fill in the fields exactly as follows:
    - 🔘 **Let me select individual events.**
 2. Check the boxes for:
    - ✅ **Pull requests** *(Triggers on PR opened, synchronize/new push, reopened)*
-   - ✅ **Issue comments** *(Enables `@hyperion` interactive bot commands in PR discussion)*
+   - ✅ **Issue comments** *(Enables `@hyperion-code-review` interactive bot commands in PR discussion)*
 3. Ensure **Active** is checked.
 4. Click **Add webhook**.
 
@@ -97,12 +97,12 @@ Hyperion listens to PR comments and empowers developers to interact with the rev
 
 | Command | Action | Description |
 |---|---|---|
-| `@hyperion review` | 🔄 **On-Demand Re-Audit** | Bypasses the cooldown cache and immediately re-evaluates the entire PR diff. |
-| `@hyperion explain <query>` | 💬 **Interactive Q&A** | Answers questions about specific findings, security implications, or architectural tradeoffs. |
-| `@hyperion apply-fixes` | 🛠️ **Direct Branch Auto-Fix** | Atomically applies all verified AST-safe code suggestions directly to the PR's current branch in-place (no auxiliary PRs created). |
+| `@hyperion-code-review review` | 🔄 **On-Demand Re-Audit** | Bypasses the cooldown cache and immediately re-evaluates the entire PR diff. |
+| `@hyperion-code-review explain <query>` | 💬 **Interactive Q&A** | Answers questions about specific findings, security implications, or architectural tradeoffs. |
+| `@hyperion-code-review apply-fixes` | 🛠️ **Automated Remediation PR** | Bundles all AST-safe fixes and companion unit tests into a dedicated branch and opens a Pull Request targeting your PR branch without modifying your working branch directly. |
 
 > [!NOTE]
-> **Branch Protection Guard:** `@hyperion apply-fixes` will safely reject direct commits to protected branches (`main`, `master`, `develop`, `production`) to protect production stability. Always use feature branches for pull requests.
+> **Zero Risk Remediation:** `@hyperion-code-review apply-fixes` never commits directly to your working branch. It creates a dedicated remediation branch (`hyperion/fixes-pr-<number>`) and submits a single Pull Request for your full review and verification.
 
 ---
 
