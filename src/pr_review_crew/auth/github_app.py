@@ -1,21 +1,25 @@
 """
 GitHub App Authentication & Installation Token Manager.
 Provides ephemeral, repository-scoped authentication tokens for multi-tenant installations.
-Supports automatic JWT signing (RS256), bounded O(1) in-memory TTL token caching,
-per-installation lock concurrency, and seamless event-loop threadsafe execution.
+Supports automatic JWT signing (RS256), thread-safe bounded O(1) in-memory TTL token caching,
+per-installation lock concurrency, SSRF-blocking transport, and file permission checks (0600).
 """
 
 import os
+import stat
 import time
 import base64
 import logging
 import asyncio
+import threading
 import concurrent.futures
 from typing import Optional, Dict, Tuple
 from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
 import httpx
 import jwt
+
+from src.pr_review_crew.tools.github_diff_tool import SSRFBlockingTransport
 
 logger = logging.getLogger("hyperion_app_auth")
 
@@ -31,13 +35,35 @@ def set_server_event_loop(loop: asyncio.AbstractEventLoop) -> None:
 def _load_private_key() -> Optional[str]:
     """
     Loads RSA private key from:
-    1. GITHUB_APP_PRIVATE_KEY_PATH (path to .pem file on disk)
-    2. GITHUB_APP_PRIVATE_KEY (raw PEM string or base64 encoded PEM)
+    1. GITHUB_APP_PRIVATE_KEY_PATH (path to .pem file on disk) with strict 0600 permissions check.
+    2. GITHUB_APP_PRIVATE_KEY (raw PEM string or base64 encoded PEM).
     Enforces strict PEM structure validation to prevent injection or corruption.
     """
     key_path = os.getenv("GITHUB_APP_PRIVATE_KEY_PATH")
     if key_path and os.path.exists(key_path):
         try:
+            # File permission check: Ensure private key file is restricted to 600 permissions before reading
+            st = os.stat(key_path)
+            mode = stat.S_IMODE(st.st_mode)
+            if os.name != "nt":  # Unix / macOS permissions check
+                if mode != 0o600:
+                    logger.warning(
+                        f"Private key file '{key_path}' has permissions {oct(mode)}, expected 0600. "
+                        "Restricting permissions to 0600..."
+                    )
+                    try:
+                        os.chmod(key_path, 0o600)
+                        mode = stat.S_IMODE(os.stat(key_path).st_mode)
+                    except Exception as chmod_exc:
+                        logger.error(f"Failed to chmod private key {key_path}: {chmod_exc}")
+
+                    if mode != 0o600:
+                        logger.error(
+                            f"Private key file '{key_path}' has insecure permissions {oct(mode)}. "
+                            "Expected 0600. Refusing to load private key."
+                        )
+                        return None
+
             with open(key_path, "r", encoding="utf-8") as f:
                 content = f.read().strip()
                 if "-----BEGIN" in content and "PRIVATE KEY-----" in content:
@@ -69,40 +95,46 @@ def _load_private_key() -> Optional[str]:
 
 class BoundedTokenCache:
     """
-    O(1) bounded in-memory cache for installation access tokens with TTL eviction.
+    Thread-safe O(1) bounded in-memory cache for installation access tokens with TTL eviction.
+    Uses threading.RLock to protect OrderedDict operations across worker threads and async tasks.
     Enforces maxsize=1000 to prevent unbounded memory growth in multi-tenant environments.
     """
 
     def __init__(self, maxsize: int = 1000):
         self.maxsize = maxsize
         self._cache: OrderedDict[int, Tuple[str, float]] = OrderedDict()
+        self._lock = threading.RLock()
 
     def get(self, installation_id: int) -> Optional[str]:
         now = time.time()
-        if installation_id in self._cache:
-            tok, exp = self._cache[installation_id]
-            if now < exp - 120:  # Valid with at least 2 minutes margin
-                self._cache.move_to_end(installation_id)
-                return tok
-            del self._cache[installation_id]
-        return None
+        with self._lock:
+            if installation_id in self._cache:
+                tok, exp = self._cache[installation_id]
+                if now < exp - 120:  # Valid with at least 2 minutes margin
+                    self._cache.move_to_end(installation_id)
+                    return tok
+                del self._cache[installation_id]
+            return None
 
     def set(self, installation_id: int, token: str, expiry_ts: float) -> None:
-        if installation_id in self._cache:
-            del self._cache[installation_id]
-        elif len(self._cache) >= self.maxsize:
-            self._cache.popitem(last=False)  # Evict oldest entry O(1)
-        self._cache[installation_id] = (token, expiry_ts)
+        with self._lock:
+            if installation_id in self._cache:
+                del self._cache[installation_id]
+            elif len(self._cache) >= self.maxsize:
+                self._cache.popitem(last=False)  # Evict oldest entry O(1)
+            self._cache[installation_id] = (token, expiry_ts)
 
     def invalidate(self, installation_id: int) -> None:
-        if installation_id in self._cache:
-            del self._cache[installation_id]
+        with self._lock:
+            if installation_id in self._cache:
+                del self._cache[installation_id]
 
     def __contains__(self, installation_id: int) -> bool:
         return self.get(installation_id) is not None
 
     def __getitem__(self, installation_id: int) -> Tuple[str, float]:
-        return self._cache[installation_id]
+        with self._lock:
+            return self._cache[installation_id]
 
     def __setitem__(self, installation_id: int, val: Tuple[str, float]) -> None:
         self.set(installation_id, val[0], val[1])
@@ -111,15 +143,17 @@ class BoundedTokenCache:
         self.invalidate(installation_id)
 
     def __len__(self) -> int:
-        return len(self._cache)
+        with self._lock:
+            return len(self._cache)
 
 
 class GitHubAppAuthManager:
     """
     Manages GitHub App authentication:
     - Generates RS256 JWTs for GitHub App API calls.
-    - Exchanges JWTs for installation access tokens with bounded O(1) in-memory TTL caching.
+    - Exchanges JWTs for installation access tokens with thread-safe bounded O(1) in-memory TTL caching.
     - Employs per-installation lock granularity to prevent cross-tenant concurrency bottlenecks.
+    - Employs SSRFBlockingTransport to validate GitHub API host IPs.
     - Seamlessly falls back to personal GITHUB_TOKEN if App credentials are not provided.
     """
 
@@ -130,7 +164,7 @@ class GitHubAppAuthManager:
     ):
         self._app_id = app_id if app_id is not None else int(os.getenv("GITHUB_APP_ID", "0") or "0")
         self._private_key = private_key if private_key is not None else _load_private_key()
-        # installation_id -> (token, expiration_timestamp) bounded cache
+        # Thread-safe bounded cache (protected by threading.RLock)
         self._token_cache = BoundedTokenCache(maxsize=1000)
         # Per-installation locks to prevent global lock contention across tenants
         self._locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -159,7 +193,7 @@ class GitHubAppAuthManager:
     async def get_installation_token_async(self, installation_id: int) -> Optional[str]:
         """
         Retrieves a valid installation access token for the given installation_id.
-        Uses bounded in-memory cache if token is still valid (>120s remaining).
+        Uses thread-safe bounded in-memory cache if token is still valid (>120s remaining).
         """
         if not self.is_configured or not installation_id:
             return None
@@ -183,7 +217,11 @@ class GitHubAppAuthManager:
                     "Accept": "application/vnd.github.v3+json",
                 }
                 url = f"https://api.github.com/app/installations/{installation_id}/access_tokens"
-                async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
+                async with httpx.AsyncClient(
+                    transport=SSRFBlockingTransport(),
+                    timeout=15.0,
+                    follow_redirects=False,
+                ) as client:
                     resp = await client.post(url, headers=headers)
                     if resp.status_code in (200, 201):
                         data = resp.json()

@@ -9,6 +9,8 @@ import re
 import base64
 import asyncio
 import logging
+import socket
+import ipaddress
 import concurrent.futures
 from typing import Type, Optional, Dict, List, Any, Tuple, Set
 import httpx
@@ -19,6 +21,38 @@ logger = logging.getLogger("pr_review_tools")
 
 # Strict pattern for repository identifiers to prevent SSRF and path traversal
 REPO_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
+
+
+class SSRFBlockingTransport(httpx.AsyncHTTPTransport):
+    """
+    SSRF-hardened AsyncHTTPTransport using ipaddress and socket.gethostbyname
+    to validate host IPs before request execution.
+    Rejects private, loopback, link-local, reserved, and multicast IP ranges.
+    """
+
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("verify", True)
+        super().__init__(*args, **kwargs)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        try:
+            resolved_ip = socket.gethostbyname(host)
+            ip_obj = ipaddress.ip_address(resolved_ip)
+            if (
+                ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_reserved
+                or ip_obj.is_multicast
+            ):
+                raise httpx.ConnectError(
+                    f"SSRF blocked: Host '{host}' resolved to forbidden IP '{resolved_ip}'"
+                )
+        except (socket.gaierror, socket.error) as exc:
+            raise httpx.ConnectError(f"DNS resolution failed for '{host}': {exc}")
+
+        return await super().handle_async_request(request)
 
 
 def _get_github_headers(token: str, accept: str = "application/vnd.github.v3+json") -> Dict[str, str]:
@@ -62,7 +96,7 @@ async def fetch_github_pr_diff_async(repo_name: str, pr_number: int, auth_token:
         )
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
             meta_url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
             meta_resp = await client.get(meta_url, headers=_get_github_headers(github_token))
             if meta_resp.status_code != 200:
@@ -122,7 +156,7 @@ async def post_or_edit_github_comment_async(
         return "Error: Neither GitHub App token nor GITHUB_TOKEN is available."
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
             if comment_id:
                 url = f"https://api.github.com/repos/{repo_name}/issues/comments/{comment_id}"
                 resp = await client.patch(
@@ -174,7 +208,7 @@ async def post_initial_review_comment_async(
         "> ⏱️ *Hang tight! This comment will update automatically once the review is ready.*"
     )
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
             url = f"https://api.github.com/repos/{repo_name}/issues/{pr_number}/comments"
             resp = await client.post(
                 url,
@@ -331,7 +365,7 @@ async def get_pr_details_async(repo_name: str, pr_number: int, auth_token: Optio
         return None
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
             url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
             resp = await client.get(url, headers=_get_github_headers(github_token))
             if resp.status_code == 200:
@@ -383,7 +417,7 @@ async def submit_github_pr_review_async(
         payload["comments"] = comments
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
             url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}/reviews"
             resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
             if resp.status_code in (200, 201):
@@ -440,7 +474,7 @@ async def get_file_content_and_sha_async(
         return None
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
             url = f"https://api.github.com/repos/{repo_name}/contents/{file_path}?ref={ref}"
             resp = await client.get(url, headers=_get_github_headers(github_token))
             if resp.status_code == 200:
@@ -492,7 +526,7 @@ async def commit_file_to_branch_async(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, verify=True) as client:
+        async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
             url = f"https://api.github.com/repos/{repo_name}/contents/{file_path}"
             resp = await client.put(url, headers=_get_github_headers(github_token), json=payload)
             if resp.status_code in (200, 201):

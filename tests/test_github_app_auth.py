@@ -307,3 +307,70 @@ def test_webhook_issue_comment_apply_fixes_with_installation_id():
         assert data["status"] == "accepted"
         assert data["command"] == "apply-fixes"
         assert data["installation_id"] == 175448264
+
+
+# ---------------------------------------------------------------------------
+# Test Security Hardening: SSRFBlockingTransport, Thread-Safe Cache & Perms
+# ---------------------------------------------------------------------------
+
+def test_ssrf_blocking_transport_blocks_private_and_loopback():
+    """Verify SSRFBlockingTransport blocks loopback and private IP destinations."""
+    from src.pr_review_crew.tools.github_diff_tool import SSRFBlockingTransport
+    import httpx
+
+    transport = SSRFBlockingTransport()
+
+    async def run_checks():
+        async with httpx.AsyncClient(transport=transport) as c:
+            # 1. Loopback
+            with pytest.raises(httpx.ConnectError, match="SSRF blocked"):
+                await c.get("http://127.0.0.1:8000")
+
+            # 2. AWS / Cloud metadata
+            with pytest.raises(httpx.ConnectError, match="SSRF blocked"):
+                await c.get("http://169.254.169.254/latest/meta-data")
+
+            # 3. Private RFC-1918
+            with pytest.raises(httpx.ConnectError, match="SSRF blocked"):
+                await c.get("http://10.0.0.1/admin")
+
+    asyncio.run(run_checks())
+
+
+def test_bounded_token_cache_thread_safety():
+    """Verify BoundedTokenCache operations are protected against concurrent mutation."""
+    from src.pr_review_crew.auth.github_app import BoundedTokenCache
+    import concurrent.futures
+
+    cache = BoundedTokenCache(maxsize=50)
+
+    def worker(worker_id: int):
+        for i in range(100):
+            key = (worker_id * 100) + i
+            cache.set(key, f"token_{key}", time.time() + 3600)
+            _ = cache.get(key)
+            if i % 10 == 0:
+                cache.invalidate(key)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, w) for w in range(8)]
+        concurrent.futures.wait(futures)
+
+    assert len(cache) <= 50
+
+
+def test_private_key_file_permission_enforcement(tmp_path, rsa_test_keys):
+    """Verify private key loading enforces 0600 permissions."""
+    from src.pr_review_crew.auth.github_app import _load_private_key
+    import stat
+
+    private_pem, _ = rsa_test_keys
+    key_file = tmp_path / "test_key.pem"
+    key_file.write_text(private_pem)
+
+    # Set 0600 permissions
+    os.chmod(key_file, 0o600)
+    with patch.dict(os.environ, {"GITHUB_APP_PRIVATE_KEY_PATH": str(key_file)}, clear=False):
+        loaded = _load_private_key()
+        assert loaded == private_pem.strip()
+
