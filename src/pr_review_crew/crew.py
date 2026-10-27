@@ -4,6 +4,7 @@ Wires agents and tasks with benchmark-validated LLMs (gemini-3.1-flash-lite and 
 """
 
 import os
+import logging
 import ipaddress
 import socket
 from urllib.parse import urlparse
@@ -16,6 +17,41 @@ from src.pr_review_crew.tools.github_diff_tool import GitHubPRDiffTool, PostGitH
 from src.pr_review_crew.tools.local_git_tool import LocalGitDiffTool
 
 load_dotenv()
+
+# Suppress benign token-estimation warning from BaseLLM
+logging.getLogger("crewai.llms.base_llm").setLevel(logging.ERROR)
+
+# Enable native token counting for Gemini models with system instructions
+try:
+    from crewai.llms.providers.gemini.completion import GeminiCompletion
+
+    def _native_gemini_get_input_tokens(self, messages, tools=None, response_model=None) -> int:
+        if not messages:
+            return 0
+        try:
+            formatted_content, system_instruction = self._format_messages_for_gemini(messages)
+            contents_to_count = list(formatted_content) if isinstance(formatted_content, list) else ([formatted_content] if formatted_content else [])
+            if system_instruction:
+                contents_to_count.insert(0, str(system_instruction))
+            if not contents_to_count:
+                return 0
+            client = self._get_sync_client()
+            response = client.models.count_tokens(
+                model=self.model,
+                contents=contents_to_count,
+            )
+            return int(response.total_tokens)
+        except Exception:
+            if isinstance(messages, str):
+                char_count = len(messages)
+            else:
+                from crewai.utilities.message_utils import message_content_text
+                char_count = sum(len(message_content_text(m)) for m in messages)
+            return (char_count + 3) // 4
+
+    GeminiCompletion.get_input_tokens_count = _native_gemini_get_input_tokens
+except Exception:
+    pass
 
 ALLOWED_GIT_DOMAINS = {"github.com", "gitlab.com"}
 
