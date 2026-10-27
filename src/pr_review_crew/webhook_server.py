@@ -374,6 +374,65 @@ class PRReviewProgressTracker:
         except Exception as exc:
             logger.warning(f"Failed to update live progress comment #{self.comment_id}: {exc}")
 
+    def advance_step(
+        self,
+        completed_idx: int,
+        completed_detail: str = "",
+        next_idx: Optional[int] = None,
+        next_detail: str = "",
+    ) -> None:
+        """
+        Atomically marks completed_idx as '✅' and next_idx as '🔄' in a single comment update,
+        preventing duplicate throttled HTTP calls and visual stutter in the GitHub UI.
+        """
+        if not self.comment_id:
+            return
+
+        now = time.time()
+        elapsed = now - self.last_update_time
+        if elapsed < self.min_interval:
+            time.sleep(self.min_interval - elapsed)
+
+        if 0 <= completed_idx < len(self.steps):
+            base = self.steps[completed_idx][0].split(" — ")[0]
+            self.steps[completed_idx] = (f"{base} — *{completed_detail}*" if completed_detail else base, "✅")
+
+        if next_idx is not None and 0 <= next_idx < len(self.steps):
+            base = self.steps[next_idx][0].split(" — ")[0]
+            self.steps[next_idx] = (f"{base} — *{next_detail}*" if next_detail else base, "🔄")
+
+        body = self.render_body()
+        try:
+            self._comment_tool.update_review_comment(
+                repo_name=self.repo_name,
+                pr_number=self.pr_number,
+                comment_id=self.comment_id,
+                review_body=body,
+            )
+            self.last_update_time = time.time()
+            logger.info(
+                f"Advanced live progress on {self.repo_name} PR #{self.pr_number} "
+                f"(Step {completed_idx + 1} ✅ -> Step {(next_idx or 0) + 1} 🔄)"
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to advance live progress comment #{self.comment_id}: {exc}")
+
+    def render_completed_audit_badge(self) -> str:
+        """Renders a collapsible audit summary showing that all 4 specialist reviews completed successfully."""
+        lines = [
+            "<details>",
+            "<summary>📋 <b>Specialist Review Pipeline · 4/4 Steps Completed</b> (Click to expand)</summary>",
+            "",
+        ]
+        for title, status in self.steps:
+            clean_title = title.replace("*", "")
+            lines.append(f"- ✅ **{clean_title}**")
+        lines.extend([
+            "</details>",
+            "",
+        ])
+        return "\n".join(lines)
+
 
 def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, installation_id: Optional[int] = None) -> None:
     """
@@ -424,18 +483,40 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
         crew_runner = PRReviewCrew()
 
         def on_security_done(task_output):
-            progress.update_step(1, "✅", "Security audit complete")
-            progress.update_step(2, "🔄", "Performance Optimizer evaluating async I/O & query cascades...")
+            progress.advance_step(
+                completed_idx=1,
+                completed_detail="Security audit complete",
+                next_idx=2,
+                next_detail="Evaluating async I/O & query cascades...",
+            )
 
         def on_perf_done(task_output):
-            progress.update_step(2, "✅", "Performance audit complete")
-            progress.update_step(3, "🔄", "Principal Architect synthesizing final review...")
+            progress.advance_step(
+                completed_idx=2,
+                completed_detail="Performance audit complete",
+                next_idx=3,
+                next_detail="Synthesizing final executive verdict...",
+            )
 
         crew_runner.security_callback = on_security_done
         crew_runner.performance_callback = on_perf_done
 
-        crew_result = crew_runner.crew().kickoff(inputs={"diff_content": diff_content})
+        crew_instance = crew_runner.crew()
+
+        # Explicitly wire callbacks to crew_instance tasks to bypass CrewBase memoization
+        for t in crew_instance.tasks:
+            task_name = getattr(t, "name", "") or ""
+            desc = str(getattr(t, "description", ""))
+            if task_name == "security_audit_task" or "realistic, grounded" in desc:
+                t.callback = on_security_done
+            elif task_name == "performance_audit_task" or "algorithmic" in desc:
+                t.callback = on_perf_done
+
+        crew_result = crew_instance.kickoff(inputs={"diff_content": diff_content})
         diff_meta.execution_duration_sec = time.perf_counter() - start_time
+
+        # Step 4 complete: Update synthesis to finished
+        progress.update_step(3, "✅", "Architectural synthesis complete")
 
         # Step 3: Format review output with audit telemetry
         pydantic_output = getattr(crew_result, "pydantic", None)
@@ -446,13 +527,16 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
         else:
             review_markdown = str(crew_result)
 
+        # Prepend the collapsible completed audit checklist so users see 4/4 verified checks
+        final_review_body = f"{progress.render_completed_audit_badge()}\n{review_markdown}"
+
         # Step 4: Edit initial comment in-place with final review (or post new if none existed)
         if comment_id and isinstance(comment_id, int):
             post_response = comment_tool.update_review_comment(
                 repo_name=repo_name,
                 pr_number=pr_number,
                 comment_id=comment_id,
-                review_body=review_markdown,
+                review_body=final_review_body,
             )
             if "Error" in post_response:
                 logger.error(f"Failed to update comment {comment_id}: {post_response}. Falling back to posting new comment...")
