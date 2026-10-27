@@ -342,3 +342,216 @@ async def test_issue_comment_explain_command(monkeypatch):
     data = resp.json()
     assert data["status"] == "accepted"
     assert data["command"] == "explain"
+
+
+def test_determine_companion_test_path():
+    """Verify companion test path mapping for diverse file types and safety guards."""
+    from src.pr_review_crew.webhook_server import determine_companion_test_path
+
+    # Python source files
+    assert determine_companion_test_path("src/database.py") == "tests/test_autofix_database.py"
+    assert determine_companion_test_path("app/auth/service.py") == "tests/test_autofix_service.py"
+
+    # TypeScript / JavaScript
+    assert determine_companion_test_path("frontend/src/utils.ts") == "tests/test_autofix_utils.test.ts"
+    assert determine_companion_test_path("components/Button.jsx") == "tests/test_autofix_Button.test.jsx"
+
+    # Go source files
+    assert determine_companion_test_path("pkg/api/client.go") == "pkg/api/client_autofix_test.go"
+
+    # Test files themselves should be ignored (never generate a test for a test)
+    assert determine_companion_test_path("tests/test_auth.py") is None
+    assert determine_companion_test_path("src/auth_test.go") is None
+    assert determine_companion_test_path("specs/service_spec.js") is None
+
+    # Documentation and configs should be ignored
+    assert determine_companion_test_path("README.md") is None
+    assert determine_companion_test_path("config.yaml") is None
+    assert determine_companion_test_path("Dockerfile") is None
+
+
+def test_generate_companion_unit_test_ast_validation(monkeypatch):
+    """Verify companion unit test generation strips markdown fences and validates AST syntax."""
+    from src.pr_review_crew.webhook_server import generate_companion_unit_test
+    from src.pr_review_crew.schemas import CodeIssue
+
+    mock_issue = CodeIssue(
+        file_path="src/calc.py",
+        line_number=10,
+        category="LOGIC",
+        severity="HIGH",
+        title="ZeroDivisionError",
+        exploit_or_impact="Division by zero crash",
+        suggested_fix="if b == 0: raise ValueError('Cannot divide by zero')",
+    )
+
+    # 1. Valid Python code output from LLM (wrapped in markdown fences)
+    valid_test_output = """```python
+import pytest
+
+def test_division_by_zero_handled():
+    assert True
+```"""
+    class MockLLMValid:
+        def __init__(self, *args, **kwargs):
+            pass
+        def call(self, prompt):
+            return valid_test_output
+
+    monkeypatch.setattr("crewai.LLM", MockLLMValid)
+    res = generate_companion_unit_test(
+        file_path="src/calc.py",
+        original_content="def div(a, b): return a / b",
+        patched_content="def div(a, b):\n    if b == 0: raise ValueError()\n    return a / b",
+        issues=[mock_issue],
+    )
+    assert res is not None
+    assert "def test_division_by_zero_handled():" in res
+    assert not res.startswith("```")
+
+    # 2. Syntax-error output from LLM should fail AST validation and safely return None
+    broken_test_output = """```python
+def test_syntax_error(
+    # missing closing parenthesis and invalid syntax
+    if True
+```"""
+    class MockLLMBroken:
+        def __init__(self, *args, **kwargs):
+            pass
+        def call(self, prompt):
+            return broken_test_output
+
+    monkeypatch.setattr("crewai.LLM", MockLLMBroken)
+    res_broken = generate_companion_unit_test(
+        file_path="src/calc.py",
+        original_content="def div(a, b): return a / b",
+        patched_content="def div(a, b): return a / b",
+        issues=[mock_issue],
+    )
+    assert res_broken is None
+
+
+def test_process_autofix_job_commits_companion_test(monkeypatch):
+    """Verify process_autofix_job commits both source fix and companion unit test directly to head_ref."""
+    from src.pr_review_crew.webhook_server import process_autofix_job
+    from src.pr_review_crew.schemas import PullRequestReviewOutput, CodeIssue, AgentFixPrompt
+
+    # Mock PR Details
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.get_pr_details",
+        lambda self, repo, pr: {
+            "head_ref": "feature/fix-auth",
+            "head_repo": "octocat/Hello-World",
+            "base_ref": "develop",
+        },
+    )
+    # Mock Initial Status Comment
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.post_initial_review_comment",
+        lambda self, repo, pr: 999,
+    )
+    # Mock Diff
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.GitHubPRDiffTool._run",
+        lambda self, repo_name, pr_number: "diff --git a/src/auth.py b/src/auth.py\n+ def login(): pass",
+    )
+
+    # Mock Crew Kickoff returning 1 actionable issue
+    class MockCrewResult:
+        pydantic = PullRequestReviewOutput(
+            pr_summary="Vulnerability detected",
+            security_score=50,
+            performance_score=80,
+            confidence_score=95,
+            merge_recommendation="REQUEST_CHANGES",
+            issues=[
+                CodeIssue(
+                    file_path="src/auth.py",
+                    line_number=5,
+                    category="SECURITY",
+                    severity="HIGH",
+                    title="Insecure Token Comparison",
+                    exploit_or_impact="Timing attack",
+                    suggested_fix="import hmac\nhmac.compare_digest(a, b)",
+                )
+            ],
+            agent_fix_prompt=AgentFixPrompt(
+                prompt_instructions="1. Fix token comparison",
+                verification_checklist=["- [ ] Check timing safety"],
+            ),
+        )
+
+    class MockCrewRunner:
+        def crew(self):
+            class MockCrew:
+                def kickoff(self, inputs):
+                    return MockCrewResult()
+            return MockCrew()
+
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.PRReviewCrew", MockCrewRunner)
+
+    # Mock fetching file content: source file exists, test file does not exist yet
+    def mock_get_file(repo, file_path, ref):
+        if file_path == "src/auth.py":
+            return ("def check(a, b):\n    return a == b\n", "sha_source_123")
+        elif file_path == "tests/test_autofix_auth.py":
+            return None  # Brand new test file
+        return None
+
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.get_file_content_and_sha",
+        lambda self, repo, file_path, ref: mock_get_file(repo, file_path, ref),
+    )
+
+    # Mock Patched File & Companion Test Generation
+    monkeypatch.setattr(
+        "src.pr_review_crew.webhook_server.generate_patched_file_content",
+        lambda file_path, original_content, issues: "import hmac\ndef check(a, b):\n    return hmac.compare_digest(a, b)\n",
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.webhook_server.generate_companion_unit_test",
+        lambda file_path, original_content, patched_content, issues, existing_test_content=None: "def test_timing_attack_neutralized(): assert True\n",
+    )
+
+    commits_made = []
+    def mock_commit(repo_name, branch, file_path, new_content, blob_sha=None, message=""):
+        commits_made.append({
+            "file_path": file_path,
+            "branch": branch,
+            "blob_sha": blob_sha,
+            "message": message,
+        })
+        return {"success": True, "commit_sha": f"sha_{len(commits_made)}123456"}
+
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.commit_file_to_branch",
+        lambda self, repo_name, branch, file_path, new_content, blob_sha=None, message="": mock_commit(
+            repo_name, branch, file_path, new_content, blob_sha, message
+        ),
+    )
+
+    updated_comments = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.update_review_comment",
+        lambda self, repo, pr, comment_id, body: updated_comments.append(body),
+    )
+
+    # Execute Autofix Job
+    process_autofix_job(repo_name="octocat/Hello-World", pr_number=42, requester="octocat")
+
+    # Assert 2 commits were made: source fix and companion unit test
+    assert len(commits_made) == 2
+    assert commits_made[0]["file_path"] == "src/auth.py"
+    assert commits_made[0]["blob_sha"] == "sha_source_123"
+    assert commits_made[0]["branch"] == "feature/fix-auth"
+
+    assert commits_made[1]["file_path"] == "tests/test_autofix_auth.py"
+    assert commits_made[1]["blob_sha"] is None  # New file creation!
+    assert commits_made[1]["branch"] == "feature/fix-auth"
+
+    # Assert PR status comment was updated with both files
+    assert len(updated_comments) == 1
+    assert "`src/auth.py`" in updated_comments[0]
+    assert "`tests/test_autofix_auth.py`" in updated_comments[0]
+    assert "Companion Test 🧪" in updated_comments[0]
+
