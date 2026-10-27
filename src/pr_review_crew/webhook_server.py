@@ -23,9 +23,7 @@ from dotenv import load_dotenv
 load_dotenv(PROJECT_ROOT / ".env")
 
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Header, status
-from fastapi.responses import JSONResponse, HTMLResponse
-from pydantic import BaseModel
-from datetime import datetime, timezone
+from fastapi.responses import JSONResponse
 import uvicorn
 
 from src.pr_review_crew.crew import PRReviewCrew
@@ -38,8 +36,6 @@ from src.pr_review_crew.tools.github_diff_tool import (
 from src.pr_review_crew.auth.github_app import app_auth_manager
 from src.pr_review_crew.schemas import PullRequestReviewOutput, PRDiffMetadata
 from src.pr_review_crew.main import format_markdown_review
-from src.pr_review_crew.audit_store import audit_store, AuditRecord
-from src.pr_review_crew.dashboard import get_dashboard_html
 
 # Configure structured logging
 logging.basicConfig(
@@ -58,8 +54,6 @@ async def lifespan(app_instance: FastAPI):
     from src.pr_review_crew.auth.github_app import set_server_event_loop
     set_server_event_loop(asyncio.get_running_loop())
     logger.info("Registered main server event loop for threadsafe token execution.")
-    # Startup Background Hydration from GitHub API (Zero Database)
-    asyncio.create_task(audit_store.sync_recent_github_reviews_async())
     yield
 
 
@@ -393,28 +387,6 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
 
         if isinstance(pydantic_output, PullRequestReviewOutput):
             review_markdown = format_markdown_review(pydantic_output, pr_identifier, diff_metadata=diff_meta)
-            # Record in-memory audit stats (Zero Database)
-            audit_store.add_record(
-                AuditRecord(
-                    id=f"{repo_name}#{pr_number}",
-                    repo_name=repo_name,
-                    pr_number=pr_number,
-                    pr_title=pr_title,
-                    merge_recommendation=pydantic_output.merge_recommendation,
-                    security_score=pydantic_output.security_score,
-                    performance_score=pydantic_output.performance_score,
-                    confidence_score=pydantic_output.confidence_score,
-                    issues_count=len(pydantic_output.issues),
-                    pr_summary=pydantic_output.pr_summary,
-                    created_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                    duration_sec=diff_meta.execution_duration_sec,
-                    changed_files_count=diff_meta.changed_files_count,
-                    total_additions=diff_meta.total_additions,
-                    total_deletions=diff_meta.total_deletions,
-                    html_url=f"https://github.com/{repo_name}/pull/{pr_number}",
-                    raw_markdown=review_markdown,
-                )
-            )
         else:
             review_markdown = str(crew_result)
 
@@ -796,79 +768,14 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
 
 
 
-class SandboxReviewRequest(BaseModel):
-    diff_content: str
-
-
 @app.get("/", summary="Root Health Status")
 async def root():
     return {
         "service": "PR Review Crew Webhook Service",
         "status": "online",
-        "dashboard_url": "/dashboard",
         "docs_url": "/docs",
         "health_url": "/health",
     }
-
-
-@app.get("/dashboard", summary="Hyperion Web Dashboard", response_class=HTMLResponse)
-async def dashboard_page():
-    """Serves the standalone Hyperion Web Dashboard UI."""
-    return HTMLResponse(content=get_dashboard_html(), status_code=200)
-
-
-@app.get("/api/dashboard/stats", summary="Dashboard KPI Metrics & History")
-async def dashboard_stats():
-    """Returns in-memory KPI metrics and chronological audit feed (Zero Database)."""
-    return {
-        "stats": audit_store.get_stats(),
-        "reviews": [r.model_dump() for r in audit_store.get_all()],
-    }
-
-
-@app.post("/api/dashboard/sync", summary="Trigger On-Demand GitHub Review Sync")
-async def dashboard_sync():
-    """Pulls recent Hyperion review comments from GitHub into the in-memory ring buffer."""
-    synced = await audit_store.sync_recent_github_reviews_async()
-    return {
-        "status": "success",
-        "synced_count": synced,
-        "stats": audit_store.get_stats(),
-    }
-
-
-@app.post("/api/dashboard/sandbox", summary="Run Sandbox Diff Review")
-async def dashboard_sandbox(payload: SandboxReviewRequest):
-    """Executes the 3-agent crew directly on a user-submitted unified diff from the dashboard."""
-    if not payload.diff_content.strip():
-        raise HTTPException(status_code=400, detail="Empty git diff provided.")
-
-    start_time = time.perf_counter()
-    crew_runner = PRReviewCrew()
-    crew_result = await run_crew_kickoff_in_executor(crew_runner.crew(), {"diff_content": payload.diff_content})
-    duration = time.perf_counter() - start_time
-
-    pydantic_out = getattr(crew_result, "pydantic", None)
-    if isinstance(pydantic_out, PullRequestReviewOutput):
-        rec = AuditRecord(
-            id=f"sandbox#{int(time.time())}",
-            repo_name="sandbox/local-diff",
-            pr_number=0,
-            pr_title="Sandbox Interactive Review",
-            merge_recommendation=pydantic_out.merge_recommendation,
-            security_score=pydantic_out.security_score,
-            performance_score=pydantic_out.performance_score,
-            confidence_score=pydantic_out.confidence_score,
-            issues_count=len(pydantic_out.issues),
-            pr_summary=pydantic_out.pr_summary,
-            duration_sec=duration,
-            html_url=None,
-            raw_markdown=str(crew_result),
-        )
-        audit_store.add_record(rec)
-        return {"status": "success", "review": pydantic_out.model_dump()}
-
-    return {"status": "error", "detail": str(crew_result)}
 
 
 @app.get("/health", summary="Health Check")
