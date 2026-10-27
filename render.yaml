@@ -24,6 +24,24 @@ services:
         sync: false
       - key: GITHUB_WEBHOOK_SECRET
         sync: false
+      - key: GITHUB_APP_ID
+        sync: false
+      - key: GITHUB_APP_PRIVATE_KEY
+        sync: false
+      - key: SECURITY_AGENT_MODEL
+        value: gemini/gemini-3.1-flash-lite
+      - key: PERF_AGENT_MODEL
+        value: gemini/gemini-3.1-flash-lite
+      - key: SYNTH_AGENT_MODEL
+        value: gemini/gemini-3.1-flash-lite
+      - key: FALLBACK_AGENT_MODEL
+        value: gemini/gemini-3.5-flash-lite
+      - key: CREWAI_TELEMETRY_OPT_OUT
+        value: "true"
+      - key: CREWAI_SHARE_CREW
+        value: "false"
+      - key: OTEL_SDK_DISABLED
+        value: "true"
       - key: MAX_CONCURRENT_REVIEWS
         value: 3
       - key: WEBHOOK_COOLDOWN_SECONDS

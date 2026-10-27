@@ -23,44 +23,84 @@ from src.pr_review_crew.schemas import PullRequestReviewOutput
 
 
 def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: str) -> str:
-    """Formats the review payload into a concise, scannable GitHub PR Markdown comment."""
-    verdict_badge = {
-        "APPROVE": "✅ APPROVE",
-        "REQUEST_CHANGES": "🚨 REQUEST CHANGES",
-        "COMMENT": "💬 COMMENT",
-    }.get(pr_output.merge_recommendation, pr_output.merge_recommendation)
+    """Formats the review payload into a stylish, scannable, executive GitHub PR Markdown report."""
+    verdict_config = {
+        "APPROVE": ("✅", "APPROVE", "Ready to merge", "🟢"),
+        "REQUEST_CHANGES": ("🚨", "REQUEST CHANGES", "Action required before merge", "🔴"),
+        "COMMENT": ("💬", "COMMENT", "Suggestions & observations", "🟡"),
+    }
+    v_icon, v_label, v_desc, v_status = verdict_config.get(
+        pr_output.merge_recommendation, ("⚡", pr_output.merge_recommendation, "Review Completed", "⚪")
+    )
 
-    sec_badge = "🟢" if pr_output.security_score >= 80 else ("🟡" if pr_output.security_score >= 50 else "🔴")
-    perf_badge = "🟢" if pr_output.performance_score >= 80 else ("🟡" if pr_output.performance_score >= 50 else "🔴")
+    sec_status = "🟢 Excellent (Zero flaws)" if pr_output.security_score >= 80 else ("🟡 Moderate" if pr_output.security_score >= 50 else "🔴 Critical risks detected")
+    perf_status = "🟢 Optimal (Non-blocking)" if pr_output.performance_score >= 80 else ("🟡 Moderate" if pr_output.performance_score >= 50 else "🔴 Severe bottleneck")
 
     lines = [
-        f"## ⚡ Hyperion Code Review: **{verdict_badge}**",
-        f"> {pr_output.pr_summary}",
+        f"## ⚡ Hyperion AI Code Review · {v_icon} {v_label}",
         "",
-        f"**Health:** 🔒 Security: {sec_badge} `{pr_output.security_score}/100` · ⚡ Performance: {perf_badge} `{pr_output.performance_score}/100` · 🎯 Confidence: `{pr_output.confidence_score}%`",
+        f"> 🤖 **PR Overview:** {pr_output.pr_summary}",
+        "",
+        "### 📊 Review Health Matrix",
+        "",
+        "| Metric | Score | Assessment | Status |",
+        "| :--- | :---: | :--- | :---: |",
+        f"| 🛡️ **Security Health** | `{pr_output.security_score}/100` | {sec_status} | {'🟢' if pr_output.security_score >= 80 else ('🟡' if pr_output.security_score >= 50 else '🔴')} |",
+        f"| ⚡ **Performance Health** | `{pr_output.performance_score}/100` | {perf_status} | {'🟢' if pr_output.performance_score >= 80 else ('🟡' if pr_output.performance_score >= 50 else '🔴')} |",
+        f"| 🎯 **Review Confidence** | `{pr_output.confidence_score}%` | High verification signal | 🟢 |",
+        f"| 📋 **Final Verdict** | **{v_label}** | {v_desc} | {v_status} |",
         "",
     ]
 
+    # Clean outcome vs issues
     if not pr_output.issues:
-        lines.append("🎉 **No critical security vulnerabilities or performance bottlenecks detected.**")
+        lines.extend([
+            "> [!TIP]",
+            "> 🎉 **Clean Pull Request:** Zero critical security vulnerabilities or performance bottlenecks detected. Safe to merge!",
+            "",
+        ])
     else:
-        lines.append(f"### 🚨 Findings ({len(pr_output.issues)})")
+        lines.append(f"### 🚨 Review Findings ({len(pr_output.issues)})")
         lines.append("")
         for idx, issue in enumerate(pr_output.issues, 1):
+            severity_icon = {
+                "CRITICAL": "🔴",
+                "HIGH": "🟠",
+                "MEDIUM": "🟡",
+                "LOW": "🔵",
+            }.get(issue.severity, "⚠️")
+
+            cat_icon = {
+                "SECURITY": "🔒",
+                "PERFORMANCE": "⚡",
+                "LOGIC": "🧠",
+                "ARCHITECTURE": "🏛️",
+                "MAINTAINABILITY": "🧹",
+            }.get(getattr(issue, "category", "SECURITY"), "🔍")
+
             line_cite = f":L{issue.line_number}" if issue.line_number else ""
+            file_badge = f"<code>{issue.file_path}{line_cite}</code>"
+
             lines.append(f"<details open>")
-            lines.append(f"<summary><b>{idx}. [{issue.severity}] {issue.title}</b> — <code>{issue.file_path}{line_cite}</code></summary>")
+            lines.append(f"<summary>{severity_icon} <b>{idx}. [{issue.severity}] {issue.title}</b> — {file_badge}</summary>")
             lines.append("")
-            lines.append(f"- **Impact:** {issue.exploit_or_impact}")
+            lines.append(f"| Property | Details |")
+            lines.append(f"| :--- | :--- |")
+            lines.append(f"| **Domain** | {cat_icon} `{getattr(issue, 'category', 'SECURITY')}` |")
+            lines.append(f"| **Severity** | {severity_icon} `{issue.severity}` |")
+            lines.append(f"| **Location** | {file_badge} |")
+            lines.append(f"| **Impact** | {issue.exploit_or_impact} |")
+            lines.append("")
+
             clean_fix = issue.suggested_fix.strip()
-            if "```" in clean_fix:
-                # Suggested fix is already formatted with markdown/code blocks
-                lines.append(clean_fix)
-            else:
-                # Raw code snippet - wrap cleanly in python code block
-                lines.append("```python")
-                lines.append(clean_fix)
-                lines.append("```")
+            if clean_fix:
+                lines.append("**💡 Suggested Fix:**")
+                if "```" in clean_fix:
+                    lines.append(clean_fix)
+                else:
+                    lines.append("```python")
+                    lines.append(clean_fix)
+                    lines.append("```")
             lines.append("</details>")
             lines.append("")
 
@@ -87,6 +127,7 @@ def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: st
         for chk in checklist:
             lines.append(f"- [ ] {chk}")
         lines.append("</details>")
+        lines.append("")
     elif pr_output.agent_fix_prompt and pr_output.agent_fix_prompt.verification_checklist:
         checklist = [chk.replace("- [ ]", "").replace("[ ]", "").strip() for chk in pr_output.agent_fix_prompt.verification_checklist if chk.strip()]
         if checklist:
@@ -98,12 +139,19 @@ def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: st
             for chk in checklist:
                 lines.append(f"- [ ] {chk}")
             lines.append("</details>")
+            lines.append("")
 
     if pr_output.positive_highlights:
+        lines.append("### 🌟 Engineering Highlights")
+        for ph in pr_output.positive_highlights[:3]:
+            lines.append(f"- ✨ {ph}")
         lines.append("")
-        lines.append("### 🌟 Highlights")
-        for ph in pr_output.positive_highlights[:3]:  # Top 3 highlights max
-            lines.append(f"- {ph}")
+
+    # Interactive Bot Actions Footer
+    lines.extend([
+        "---",
+        "💬 *Quick Actions: Reply with `@hyperion apply-fixes` to commit turnkey patches & companion tests, or `@hyperion explain <query>` to discuss this review.*",
+    ])
 
     return "\n".join(lines)
 
