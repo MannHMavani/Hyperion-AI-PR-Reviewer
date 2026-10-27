@@ -34,8 +34,11 @@ In the Render dashboard, populate the secrets from your local `.env`:
 |---|---|
 | `GROQ_API_KEY` | Free API key from [console.groq.com](https://console.groq.com) |
 | `GEMINI_API_KEY` | Free API key from [aistudio.google.com](https://aistudio.google.com) |
-| `GITHUB_TOKEN` | PAT with `pull_requests:write` access |
+| `GITHUB_TOKEN` | PAT with `pull_requests:write` access (or GitHub App) |
 | `GITHUB_WEBHOOK_SECRET` | Secret key used for HMAC validation |
+| `GITHUB_APP_ID` | (Optional) GitHub App ID for multi-tenant installation mode |
+| `GITHUB_APP_PRIVATE_KEY` | (Optional) GitHub App Private Key PEM for bot authentication |
+| `FALLBACK_AGENT_MODEL` | Failover model (`gemini/gemini-3.5-flash-lite`) if 503 spike occurs |
 
 ### Step 3: Update GitHub Webhook URL
 Render will give you a permanent live URL (e.g. `https://ai-pr-reviewer-xxxx.onrender.com`).

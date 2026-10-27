@@ -50,6 +50,61 @@ try:
             return (char_count + 3) // 4
 
     GeminiCompletion.get_input_tokens_count = _native_gemini_get_input_tokens
+
+    # Resilient 503 / 429 Exponential Backoff Retry and Model Failover
+    _orig_handle = GeminiCompletion._handle_completion
+    _orig_ahandle = GeminiCompletion._ahandle_completion
+
+    def _resilient_handle_completion(self, contents, config, available_functions=None, from_task=None, from_agent=None, response_model=None):
+        fallback_model = os.getenv("FALLBACK_AGENT_MODEL", "gemini-3.5-flash-lite").replace("gemini/", "")
+        models_to_try = [self.model]
+        if fallback_model != self.model:
+            models_to_try.append(fallback_model)
+        last_exception = None
+        for model in models_to_try:
+            self.model = model
+            for attempt in range(2):
+                try:
+                    return _orig_handle(self, contents, config, available_functions, from_task, from_agent, response_model)
+                except Exception as e:
+                    last_exception = e
+                    err_str = str(e).lower()
+                    if any(code in err_str for code in ["503", "unavailable", "high demand", "resource_exhausted", "429"]):
+                        wait_time = (attempt + 1) * 2
+                        logging.warning(f"Transient error on {self.model}: {e}. Retrying in {wait_time}s...")
+                        import time
+                        time.sleep(wait_time)
+                    else:
+                        raise e
+            logging.warning(f"Model {model} exhausted retries. Failing over to next candidate...")
+        raise last_exception
+
+    async def _resilient_ahandle_completion(self, contents, config, available_functions=None, from_task=None, from_agent=None, response_model=None):
+        fallback_model = os.getenv("FALLBACK_AGENT_MODEL", "gemini-3.5-flash-lite").replace("gemini/", "")
+        models_to_try = [self.model]
+        if fallback_model != self.model:
+            models_to_try.append(fallback_model)
+        last_exception = None
+        for model in models_to_try:
+            self.model = model
+            for attempt in range(2):
+                try:
+                    return await _orig_ahandle(self, contents, config, available_functions, from_task, from_agent, response_model)
+                except Exception as e:
+                    last_exception = e
+                    err_str = str(e).lower()
+                    if any(code in err_str for code in ["503", "unavailable", "high demand", "resource_exhausted", "429"]):
+                        wait_time = (attempt + 1) * 2
+                        logging.warning(f"Transient error on {self.model}: {e}. Retrying in {wait_time}s...")
+                        import asyncio
+                        await asyncio.sleep(wait_time)
+                    else:
+                        raise e
+            logging.warning(f"Model {model} exhausted retries. Failing over to next candidate...")
+        raise last_exception
+
+    GeminiCompletion._handle_completion = _resilient_handle_completion
+    GeminiCompletion._ahandle_completion = _resilient_ahandle_completion
 except Exception:
     pass
 
