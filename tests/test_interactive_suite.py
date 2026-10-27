@@ -136,6 +136,40 @@ async def test_commit_file_to_branch_protected_branch_safety():
 
 
 @pytest.mark.anyio
+async def test_commit_file_to_branch_encodes_base64(monkeypatch):
+    """Verify commit_file_to_branch_async correctly Base64 encodes content for GitHub API."""
+    monkeypatch.setenv("GITHUB_TOKEN", "mock_token")
+    captured_payload = {}
+
+    async def mock_put(self, url, headers=None, json=None):
+        nonlocal captured_payload
+        captured_payload = json
+        class MockResp:
+            status_code = 200
+            def json(self):
+                return {"commit": {"sha": "c0ffee123456789", "html_url": "https://github.com/..."}}
+        return MockResp()
+
+    import httpx
+    monkeypatch.setattr(httpx.AsyncClient, "put", mock_put)
+
+    res = await commit_file_to_branch_async(
+        repo_name="octocat/Hello-World",
+        branch="feature/my-patch",
+        file_path="app/settings.py",
+        new_content="SECRET_KEY = 'safe_env'",
+        blob_sha="old_blob_sha_123",
+        message="fix: secure settings",
+    )
+    assert res["success"] is True
+    assert res["commit_sha"] == "c0ffee123456789"
+    assert captured_payload["branch"] == "feature/my-patch"
+    assert captured_payload["sha"] == "old_blob_sha_123"
+    import base64
+    assert base64.b64decode(captured_payload["content"]).decode("utf-8") == "SECRET_KEY = 'safe_env'"
+
+
+@pytest.mark.anyio
 async def test_submit_github_pr_review_own_pr_fallback(monkeypatch):
     """Verify that 422 'own pull request' falls back to 'COMMENT' and preserves inline comments."""
     monkeypatch.setenv("GITHUB_TOKEN", "mock_token")

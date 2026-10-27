@@ -409,5 +409,43 @@ def test_webhook_synchronize_with_new_commit_bypasses_cooldown(monkeypatch):
     assert len(called_jobs) == 2
 
 
+def test_progress_tracker_advance_step_and_completed_badge(monkeypatch):
+    """Verify PRReviewProgressTracker atomically advances steps and renders a completed audit badge."""
+    from src.pr_review_crew.webhook_server import PRReviewProgressTracker
+
+    tracker = PRReviewProgressTracker("mannmavani1/test-repo", 42, comment_id=999, min_interval_sec=0.0)
+    posted_bodies = []
+
+    def mock_update(self, repo_name, pr_number, comment_id, review_body):
+        posted_bodies.append(review_body)
+        return "Success"
+
+    from src.pr_review_crew.tools.github_diff_tool import PostGitHubCommentTool
+    monkeypatch.setattr(PostGitHubCommentTool, "update_review_comment", mock_update)
+
+    # Step 0 -> in progress
+    tracker.update_step(0, "🔄", "Contacting GitHub API...")
+    assert len(posted_bodies) == 1
+    assert "🔄 **Fetching PR metadata and git diff hunks — *Contacting GitHub API...***" in posted_bodies[-1]
+
+    # Advance Step 0 to ✅ and Step 1 to 🔄 atomically
+    tracker.advance_step(
+        completed_idx=0,
+        completed_detail="2 files (+10/-2)",
+        next_idx=1,
+        next_detail="Security Auditor running deep taint analysis...",
+    )
+    assert len(posted_bodies) == 2
+    assert "✅ **Fetching PR metadata and git diff hunks — *2 files (+10/-2)***" in posted_bodies[-1]
+    assert "🔄 **Security vulnerability & taint analysis — *Security Auditor running deep taint analysis...***" in posted_bodies[-1]
+
+    # Completed badge formatting
+    badge = tracker.render_completed_audit_badge()
+    assert "<details>" in badge
+    assert "4/4 Steps Completed" in badge
+    assert "- ✅ **Fetching PR metadata and git diff hunks" in badge
+
+
+
 
 

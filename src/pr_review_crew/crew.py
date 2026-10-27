@@ -346,9 +346,20 @@ class PRReviewCrew:
 
     @crew
     def crew(self) -> Crew:
-        return Crew(
+        crew_obj = Crew(
             agents=self.agents,
             tasks=self.tasks,
             process=Process.sequential,
             verbose=True,
         )
+        # Ensure dynamically attached callbacks on self are propagated to tasks even if memoized
+        sec_cb = getattr(self, "security_callback", None)
+        perf_cb = getattr(self, "performance_callback", None)
+        for t in crew_obj.tasks:
+            task_name = getattr(t, "name", "") or ""
+            desc = str(getattr(t, "description", ""))
+            if sec_cb and (task_name == "security_audit_task" or "realistic, grounded" in desc):
+                t.callback = sec_cb
+            elif perf_cb and (task_name == "performance_audit_task" or "algorithmic" in desc):
+                t.callback = perf_cb
+        return crew_obj

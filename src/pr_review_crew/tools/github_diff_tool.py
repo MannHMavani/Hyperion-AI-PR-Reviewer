@@ -552,6 +552,8 @@ async def commit_file_to_branch_async(
     if not github_token:
         return {"success": False, "error": "No GitHub authentication token available."}
 
+    b64_content = base64.b64encode(new_content.encode("utf-8")).decode("utf-8")
+
     payload: Dict[str, Any] = {
         "message": message,
         "content": b64_content,
