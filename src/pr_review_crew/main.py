@@ -64,28 +64,40 @@ def format_markdown_review(pr_output: PullRequestReviewOutput, pr_identifier: st
             lines.append("</details>")
             lines.append("")
 
-    # Format fix_prompt so numbered steps are clearly on separate lines to avoid horizontal scrollbars
-    raw_prompt = pr_output.agent_fix_prompt.prompt_instructions.strip()
-    import re
-    formatted_prompt = re.sub(r'(?<=\S)\s+(\d+\.\s)', r'\n\n\1', raw_prompt)
+    # Format fix_prompt only when issues exist and need remediation
+    if pr_output.issues and pr_output.agent_fix_prompt and pr_output.agent_fix_prompt.prompt_instructions.strip():
+        raw_prompt = pr_output.agent_fix_prompt.prompt_instructions.strip()
+        import re
+        formatted_prompt = re.sub(r'(?<=\S)\s+(\d+\.\s)', r'\n\n\1', raw_prompt)
 
-    checklist = [chk.replace("- [ ]", "").replace("[ ]", "").strip() for chk in pr_output.agent_fix_prompt.verification_checklist]
+        checklist = [chk.replace("- [ ]", "").replace("[ ]", "").strip() for chk in pr_output.agent_fix_prompt.verification_checklist]
 
-    lines.extend([
-        "<details>",
-        "<summary>🛠️ <b>Turnkey Agent Fix Prompt & Verification Checklist</b> (Click to expand)</summary>",
-        "",
-        "> *Copy-paste directly into your AI coding assistant (Antigravity, Cursor, Claude Code):*",
-        "",
-        "```text",
-        formatted_prompt,
-        "```",
-        "",
-        "**Verification Checklist:**",
-    ])
-    for chk in checklist:
-        lines.append(f"- [ ] {chk}")
-    lines.append("</details>")
+        lines.extend([
+            "<details>",
+            "<summary>🛠️ <b>Turnkey Agent Fix Prompt & Verification Checklist</b> (Click to expand)</summary>",
+            "",
+            "> *Copy-paste directly into your AI coding assistant (Antigravity, Cursor, Claude Code):*",
+            "",
+            "```text",
+            formatted_prompt,
+            "```",
+            "",
+            "**Verification Checklist:**",
+        ])
+        for chk in checklist:
+            lines.append(f"- [ ] {chk}")
+        lines.append("</details>")
+    elif pr_output.agent_fix_prompt and pr_output.agent_fix_prompt.verification_checklist:
+        checklist = [chk.replace("- [ ]", "").replace("[ ]", "").strip() for chk in pr_output.agent_fix_prompt.verification_checklist if chk.strip()]
+        if checklist:
+            lines.extend([
+                "<details>",
+                "<summary>📋 <b>Verification & Pre-Merge Checklist</b> (Click to expand)</summary>",
+                "",
+            ])
+            for chk in checklist:
+                lines.append(f"- [ ] {chk}")
+            lines.append("</details>")
 
     if pr_output.positive_highlights:
         lines.append("")

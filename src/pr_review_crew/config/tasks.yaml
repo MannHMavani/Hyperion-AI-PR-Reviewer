@@ -1,28 +1,41 @@
 security_audit_task:
   description: >
-    Conduct a rigorous security audit of the pull request changes provided below:
+    Conduct a realistic, grounded security audit of the pull request changes provided below:
     
     ```diff
     {diff_content}
     ```
     
-    Analyze all added and modified lines. Specifically evaluate:
-    1. Injection risks (SQL, Command, LDAP, Template).
-    2. Authentication and Authorization flaws (IDOR, BOLA, privilege escalation).
+    Analyze all added and modified lines. Focus on high-confidence, genuine security vulnerabilities:
+    1. Injection risks (SQL, Command, LDAP, Template) where untrusted input reaches execution sinks.
+    2. Authentication and Authorization flaws (IDOR, BOLA, privilege escalation, broken ACLs).
     3. Insecure Deserialization (pickle, unsafe yaml, unvalidated object streams).
-    4. Concurrency hazards (Race conditions, TOCTOU, double spending, lack of atomic locks).
-    5. SSRF vectors (DNS rebinding, AWS metadata 169.254.169.254, private IP ranges, open redirects).
-    6. Cryptographic and Token weaknesses (JWT 'none' algorithm, weak secrets, broken signature verification).
+    4. Concurrency hazards (Race conditions, TOCTOU, double spending under concurrent requests).
+    5. SSRF vectors (User-controlled URLs fetching AWS metadata 169.254.169.254, internal IPs, or open redirects).
+    6. Cryptographic and Token weaknesses (JWT 'none' algorithm, hardcoded secrets, broken signatures).
     7. Path traversal and Zip Slip archive extraction flaws.
     
-    For every finding, provide:
-    - Flaw title and exact severity (CRITICAL, HIGH, MEDIUM, LOW)
+    GROUNDED AUDIT & FALSE-POSITIVE PREVENTION RULES:
+    - TAINT ANALYSIS MANDATE: Only flag an issue if UNTRUSTED EXTERNAL INPUT flows into a sensitive sink. Server-side configuration (environment variables like os.getenv, local config files, hardcoded GitHub API endpoints) is NOT an injection or SSRF vector.
+    - DO NOT FLAG STANDARD PRACTICES: Normal dict usage, standard file reads, or standard library helpers are not vulnerabilities unless attacker input directly controls them without sanitization.
+    - STRICT SEVERITY CALIBRATION:
+      * CRITICAL: Directly exploitable RCE, unauthenticated SQLi / command injection, active plaintext secret leakage, or auth bypass.
+      * HIGH: Severe flaw with verified exploit path under attacker input.
+      * MEDIUM: Defense-in-depth hardening or potential issue under specific atypical preconditions.
+      * LOW: Minor hygiene suggestion or non-exploitable hardening recommendation.
+    - CLEAN CODE OUTCOME: If the PR changes are secure and follow good practices, explicitly report:
+      "### Security Audit Result: PASS
+      No genuine security vulnerabilities detected. The changes adhere to secure coding best practices."
+      DO NOT manufacture theoretical flaws to satisfy output requirements. Clean code is a completely valid and expected result.
+    
+    For any genuine findings, provide:
+    - Flaw title and exact calibrated severity (CRITICAL, HIGH, MEDIUM, LOW)
     - Affected file and line number
-    - Technical exploit mechanism and root cause
+    - Technical exploit mechanism and root cause under untrusted input
     - Production-grade refactored code snippet that completely resolves the issue
   expected_output: >
-    Comprehensive security audit listing all identified vulnerabilities with exploit mechanics,
-    severity classifications, line citations, and secure replacement code.
+    Grounded security audit listing only verified vulnerabilities with exploit mechanics,
+    calibrated severity classifications, and secure replacement code; OR an explicit PASS confirmation if the code is secure.
   agent: security_auditor
 
 performance_audit_task:
@@ -33,21 +46,29 @@ performance_audit_task:
     {diff_content}
     ```
     
-    Analyze all changed code for:
+    Analyze all changed code for genuine, high-impact performance regressions:
     1. Multi-tier database query cascades (N+1, N+3 query explosions, missing batching/eager loading).
-    2. Missing database indexes on filtered foreign keys causing full table scans.
+    2. Missing database indexes on foreign keys causing full table scans under load.
     3. Async event-loop starvation (blocking synchronous requests.get, time.sleep, or CPU-heavy loops inside async def).
-    4. Unbounded in-memory collections and caches (@lru_cache(maxsize=None), unhashed dictionary arguments).
-    5. Memory leaks (uncleaned callbacks, circular reference listeners, unclosed streams or sockets).
-    6. Inefficient Big-O time and space complexity ($O(n^2)$ nested iterations, cartesian joins).
+    4. True unbounded in-memory collections and leaks (@lru_cache(maxsize=None), caches without bounds or eviction).
+    5. Memory leaks (uncleaned callbacks, unclosed persistent connections or streams).
+    6. Severe algorithmic bottlenecks ($O(n^2)$ or exponential nested iterations on large user collections).
     
-    For each issue:
+    PRAGMATIC PERFORMANCE RULES:
+    - BOUNDED DATA STRUCTURES ARE NOT LEAKS: In-memory caches with bounds (e.g. maxsize=1000) or collections handling limited inputs are NOT memory leaks.
+    - NO PREMATURE MICRO-OPTIMIZATION: Do not flag standard list comprehensions, minor dict lookups, or small loops as performance flaws.
+    - CLEAN CODE OUTCOME: If the changes are performant, scalable, and idiomatic, explicitly report:
+      "### Performance Audit Result: PASS
+      No algorithmic bottlenecks or resource leaks detected. The changes are performant and well-scaled."
+      Do NOT invent bottlenecks on well-behaved code.
+    
+    For each genuine issue:
     - Detail the exact bottleneck and operational degradation under high throughput
     - Affected file and line numbers
-    - Complete, optimized replacement code in the target programming language implementing batching, caching, or async I/O
+    - Complete, optimized replacement code implementing batching, caching, or async I/O
   expected_output: >
-    Thorough performance evaluation detailing bottlenecks, complexity analysis, and
-    high-throughput refactored code blocks.
+    Thorough performance evaluation detailing genuine bottlenecks and high-throughput refactored code blocks;
+    OR an explicit PASS confirmation if the code is performant.
   agent: performance_optimizer
 
 synthesis_task:
@@ -55,27 +76,35 @@ synthesis_task:
     Review and synthesize the outputs from both the Security Auditor and Performance Optimizer.
     
     Your objectives:
-    1. Be concise, direct, and high-signal. Prioritize only genuine, actionable issues (max 3-4 top issues).
+    1. BE FAIR, CONSTRUCTIVE, AND HIGH-SIGNAL: Ruthlessly filter out hallucinations, false positives, theoretical nitpicks, and inflated severities. If a specialist flagged standard library code (e.g., reading an env var, using a dict, or standard async patterns) as CRITICAL/HIGH, downgrade it to LOW/MEDIUM or discard it entirely.
     2. STRICT DIFF SCOPE: You MUST ONLY raise findings on files that are explicitly modified in the git diff (under "## Changed Files:"). NEVER flag an issue for a file that is not in the PR diff. If a file is merely mentioned in markdown text, documentation, comments, or architecture diagrams (such as README.md or docs/), it is NOT part of the PR changes and MUST NOT be audited as source code.
     3. DOCUMENTATION & NON-CODE PRS: If the pull request diff modifies ONLY documentation (e.g. `.md`, `.txt`, `.rst`, images, docs/), approve it if clear or comment only on documentation quality and secret leaks. DO NOT hallucinate runtime bugs, database bottlenecks, or event-loop starvation on backend files that are not touched by the PR.
-    4. Eliminate duplicate findings, theoretical noise, and false positives. Strictly verify findings against the diff: DO NOT flag hypothetical issues (e.g., do NOT claim unsafe YAML or command injection unless `yaml.load` or `shell=True` literally exists in the diff).
+    4. ACCURATE MERGE RECOMMENDATION & HEALTH SCORES:
+       - 'APPROVE' (Scores: 90-100):
+         * The code is clean, secure, and performant (zero genuine CRITICAL/HIGH flaws).
+         * May contain minor LOW/MEDIUM suggestions, or zero findings.
+         * Default to 'APPROVE' when the author wrote clean, safe code! Celebrate good engineering.
+         * If there are no actionable issues, set 'issues' to an empty list [].
+       - 'COMMENT' (Scores: 70-89):
+         * The code is safe to run but has valuable architectural feedback, non-blocking MEDIUM suggestions, or optional improvements.
+       - 'REQUEST_CHANGES' (Scores: <70):
+         * RESERVED STRICTLY for verifiable, active CRITICAL or HIGH severity flaws with demonstrated exploit mechanisms or major breaking regressions.
+         * NEVER request changes for theoretical noise, micro-optimizations, or minor hygiene tips.
     5. CODE-ONLY SUGGESTED FIXES: In each issue, 'suggested_fix' is used directly as a GitHub 1-click '```suggestion' code replacement on that line. Therefore, 'suggested_fix' MUST contain ONLY exact, valid replacement code lines matching the indentation. NEVER write English prose, advice, or instructions (e.g., 'Refactor...', 'Replace...') in 'suggested_fix' (put explanations in 'exploit_or_impact'). If an issue cannot be resolved by directly replacing that line, leave 'suggested_fix' empty.
     6. Formulate an executive 1-2 sentence summary of the pull request.
-    7. Compute objective health scores:
-       - security_score (0-100)
-       - performance_score (0-100)
+    7. Compute objective, fair health scores:
+       - security_score (0-100) — award 90-100 for clean code with no active vulnerabilities!
+       - performance_score (0-100) — award 90-100 for clean, scalable code!
        - confidence_score (0-100)
-    8. Render the final merge recommendation:
-       - 'APPROVE': Clean PR, zero CRITICAL/HIGH findings, minor nits only.
-       - 'REQUEST_CHANGES': Contains at least one CRITICAL or HIGH severity security/performance flaw in the modified lines.
-       - 'COMMENT': Architectural suggestions or moderate improvements needed.
-    9. Draft a concise AGENT FIX PROMPT:
+    8. If issues exist, draft a concise AGENT FIX PROMPT:
        - Separate each numbered step onto a new line (1. ... \n2. ... \n3. ...); never write all steps on a single unbroken line.
        - Clear target files and exact logic replacements.
-    10. Compile a 3-5 item testable VERIFICATION CHECKLIST (`- [ ]`).
-    11. Note 2-3 positive highlights.
+       - Compile a 3-5 item testable VERIFICATION CHECKLIST (`- [ ]`).
+       If issues is empty ([]), provide an encouraging verification checklist confirming the clean state.
+    9. Note 2-3 positive highlights acknowledging good engineering practices observed in the PR diff.
   expected_output: >
     A concise, high-signal PullRequestReviewOutput structure adhering strictly to the schema.
+    If the code is clean, output an APPROVE recommendation with health scores >= 90 and an empty issues list.
   agent: tech_lead
   context:
     - security_audit_task
