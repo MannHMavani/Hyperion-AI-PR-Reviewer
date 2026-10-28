@@ -181,9 +181,14 @@ def format_markdown_review(
         lines.append("")
 
     # Interactive Bot Actions Footer
+    if pr_output.issues:
+        footer = "💬 *Quick Actions: Reply with `@hyperion-code-review apply-fixes` to create a remediation PR, or `@hyperion-code-review review` to re-run this review.*"
+    else:
+        footer = "💬 *Quick Actions: Reply with `@hyperion-code-review review` to re-run this review.*"
+
     lines.extend([
         "---",
-        "💬 *Quick Actions: Reply with `@hyperion-code-review apply-fixes` to create a remediation PR, or `@hyperion-code-review explain <query>` to discuss this review.*",
+        footer,
     ])
 
     return "\n".join(lines)
