@@ -12,6 +12,7 @@ import logging
 import socket
 import ipaddress
 import concurrent.futures
+import textwrap
 from typing import Type, Optional, Dict, List, Any, Tuple, Set
 import httpx
 from pydantic import BaseModel, Field
@@ -512,7 +513,24 @@ async def submit_github_pr_review_async(
                 resp = retry_resp
 
             # Fallback if comments were rejected (e.g. line outside diff hunk)
-            if resp.status_code == 422 and "comments" in payload:
+            if resp.status_code == 422 and "comments" in payload and payload["comments"]:
+                # Attempt granular recovery: identify which comments caused 422 and preserve the rest
+                bad_indices = set(map(int, re.findall(r"comments\[(\d+)\]", resp.text)))
+                if bad_indices:
+                    remaining_comments = [c for idx, c in enumerate(payload["comments"]) if idx not in bad_indices]
+                    if remaining_comments and len(remaining_comments) < len(payload["comments"]):
+                        logger.warning(
+                            f"GitHub rejected {len(bad_indices)} comment(s) at indices {bad_indices} with 422. "
+                            f"Retrying review with {len(remaining_comments)} remaining valid inline comments..."
+                        )
+                        payload["comments"] = remaining_comments
+                        retry_resp = await client.post(url, headers=_get_github_headers(github_token), json=payload)
+                        if retry_resp.status_code in (200, 201):
+                            data = retry_resp.json()
+                            logger.info(f"Successfully submitted GitHub review #{data.get('id')} with {len(remaining_comments)} filtered comments on {repo_name} PR #{pr_number}")
+                            return {"success": True, "review_id": data.get("id"), "html_url": data.get("html_url")}
+                        resp = retry_resp
+
                 logger.warning(f"Review with inline comments rejected (422). Retrying with summary body only...")
                 payload.pop("comments", None)
                 payload["event"] = "COMMENT"
@@ -796,23 +814,120 @@ def is_code_suggestion(text: str) -> bool:
     return True
 
 
+def extract_hunk_line_indent(diff_text: str, file_path: str, line_num: int) -> str:
+    """
+    Extracts the leading whitespace (spaces/tabs) of line `line_num` for `file_path`
+    from a unified git diff. Returns empty string if not found or if the line has no indentation.
+    """
+    if not diff_text or not file_path or not line_num or line_num <= 0:
+        return ""
+    clean_target = file_path.lstrip("./")
+    in_file = False
+    current_line = 0
+
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            curr_file = line[6:].strip().lstrip("./")
+            in_file = (curr_file == clean_target)
+            current_line = 0
+        elif in_file and line.startswith("@@"):
+            match = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            if match:
+                current_line = int(match.group(1))
+        elif in_file and current_line > 0:
+            if line.startswith("-") or line.startswith("\\"):
+                continue
+            if line.startswith("+") or line.startswith(" ") or line == "":
+                if current_line == line_num:
+                    content = line[1:] if line else ""
+                    indent_len = len(content) - len(content.lstrip())
+                    return content[:indent_len]
+                current_line += 1
+    return ""
+
+
+def reindent_code_suggestion(suggestion: str, target_indent: str) -> str:
+    """
+    Aligns a single-line or multi-line code suggestion to `target_indent`.
+    Removes existing uniform leading whitespace via textwrap.dedent, then applies
+    `target_indent` to each non-empty line.
+    """
+    if not suggestion or not target_indent:
+        return suggestion
+    dedented = textwrap.dedent(suggestion)
+    lines = dedented.splitlines()
+    reindented = [
+        (target_indent + line) if line.strip() else ""
+        for line in lines
+    ]
+    return "\n".join(reindented)
+
+
+def detect_prerequisite_imports(
+    suggested_fix: str,
+    explicit_imports: Optional[List[str]] = None,
+) -> List[str]:
+    """
+    Identifies common prerequisite library imports required by a suggested code fix.
+    Combines explicitly declared imports from the issue schema with standard library/framework detection.
+    """
+    required = list(explicit_imports or [])
+    if not suggested_fix:
+        return required
+
+    known_patterns = {
+        r"\banyio\b": "import anyio",
+        r"\baiofiles\b": "import aiofiles",
+        r"\bshutil\b": "import shutil",
+        r"\bsecrets\b": "import secrets",
+        r"\bhashlib\b": "import hashlib",
+        r"\bhtml\.escape\b": "import html",
+        r"\btextwrap\b": "import textwrap",
+        r"\bos\.path\b|\bos\.getenv\b": "import os",
+    }
+
+    lower_fix = suggested_fix.lower()
+    for pattern, imp in known_patterns.items():
+        if re.search(pattern, suggested_fix):
+            pkg = imp.split()[-1]
+            if f"import {pkg}" not in lower_fix and f"from {pkg}" not in lower_fix and imp not in required:
+                required.append(imp)
+
+    # Deduplicate while preserving order
+    seen = set()
+    result = []
+    for item in required:
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return result
+
+
 def build_inline_comments(
     issues: list,
     valid_diff_lines: Optional[Dict[str, Set[int]]] = None,
+    diff_text: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Formats CodeIssue objects into GitHub Review inline comment structures with ```suggestion blocks.
-    If valid_diff_lines is provided, filters out comments on lines not present in the PR diff hunks.
-    Ensures natural language explanations are formatted as text, not broken ```suggestion blocks.
+    Supports:
+    - Multi-line block replacement (start_line -> line)
+    - Automatic indentation alignment matching the PR diff hunk
+    - Prerequisite import alerts (> [!IMPORTANT])
+    - Standardized taxonomy badges (CWE / OWASP) and fix rationale
+    - Resilient diff hunk validation to prevent GitHub 422 errors
     """
     comments = []
     for issue in issues:
         file_path = getattr(issue, "file_path", None)
         line_number = getattr(issue, "line_number", None)
+        start_line = getattr(issue, "start_line", None)
         if not file_path or not line_number or not isinstance(line_number, int) or line_number <= 0:
             continue
 
         clean_path = file_path.lstrip("./")
+        valid_set = None
         if valid_diff_lines is not None:
             valid_set = valid_diff_lines.get(file_path) or valid_diff_lines.get(clean_path)
             if not valid_set or line_number not in valid_set:
@@ -821,11 +936,35 @@ def build_inline_comments(
                 )
                 continue
 
+        # Check multi-line block validity
+        is_multiline = False
+        if (
+            start_line is not None
+            and isinstance(start_line, int)
+            and 1 <= start_line < line_number
+        ):
+            if valid_set is not None:
+                # GitHub requires start_line to also be part of the PR diff hunk
+                if start_line in valid_set:
+                    is_multiline = True
+            else:
+                is_multiline = True
+
         category = getattr(issue, "category", "GENERAL")
         severity = getattr(issue, "severity", "MEDIUM")
         title = getattr(issue, "title", "Code Issue")
+        cwe_or_owasp = getattr(issue, "cwe_or_owasp", None)
         impact = getattr(issue, "exploit_or_impact", "")
+        fix_rationale = getattr(issue, "fix_rationale", None)
+        explicit_imports = getattr(issue, "required_imports", []) or []
         fix = (getattr(issue, "suggested_fix", "") or "").strip()
+
+        # Auto-align indentation with target diff line
+        anchor_line = start_line if (is_multiline and start_line) else line_number
+        if diff_text and fix and is_code_suggestion(fix):
+            target_indent = extract_hunk_line_indent(diff_text, clean_path, anchor_line)
+            if target_indent:
+                fix = reindent_code_suggestion(fix, target_indent)
 
         category_emoji = {
             "SECURITY": "🔒",
@@ -835,11 +974,22 @@ def build_inline_comments(
             "MAINTAINABILITY": "🛠️",
         }.get(category, "⚠️")
 
+        cwe_badge = f" `{cwe_or_owasp}`" if cwe_or_owasp else ""
         lines = [
-            f"### {category_emoji} [{severity}] {title}",
+            f"### {category_emoji} [{severity}]{cwe_badge} {title}",
             "",
             f"- **Impact:** {impact}",
         ]
+        if fix_rationale:
+            lines.append(f"- **Why this fix works:** {fix_rationale}")
+
+        prereqs = detect_prerequisite_imports(fix, explicit_imports)
+        if prereqs:
+            lines.append("")
+            lines.append("> [!IMPORTANT]")
+            req_str = ", ".join(f"`{p}`" for p in prereqs)
+            lines.append(f"> **Prerequisite:** Ensure {req_str} is added to file imports.")
+
         if fix:
             lines.append("")
             if "```" in fix:
@@ -851,10 +1001,15 @@ def build_inline_comments(
             else:
                 lines.append(f"- **Recommended Fix:** {fix}")
 
-        comments.append({
+        comment_dict: Dict[str, Any] = {
             "path": clean_path,
             "line": line_number,
             "side": "RIGHT",
             "body": "\n".join(lines),
-        })
+        }
+        if is_multiline and start_line:
+            comment_dict["start_line"] = start_line
+            comment_dict["start_side"] = "RIGHT"
+
+        comments.append(comment_dict)
     return comments

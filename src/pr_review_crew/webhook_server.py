@@ -569,7 +569,11 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
         # Step 5: If there are line-specific issues, submit inline annotations via GitHub Reviews API
         if isinstance(pydantic_output, PullRequestReviewOutput) and pydantic_output.issues:
             valid_diff_lines = parse_valid_diff_lines(diff_content) if diff_content else None
-            inline_comments = build_inline_comments(pydantic_output.issues, valid_diff_lines=valid_diff_lines)
+            inline_comments = build_inline_comments(
+                pydantic_output.issues,
+                valid_diff_lines=valid_diff_lines,
+                diff_text=diff_content,
+            )
             if inline_comments:
                 review_event = "REQUEST_CHANGES" if pydantic_output.merge_recommendation == "REQUEST_CHANGES" else "COMMENT"
                 try:
