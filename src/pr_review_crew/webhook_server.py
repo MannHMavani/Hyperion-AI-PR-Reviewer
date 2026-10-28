@@ -13,6 +13,7 @@ import logging
 from pathlib import Path
 from typing import Dict, Any, Optional
 from functools import lru_cache
+import inspect
 
 # Ensure project root is in sys.path regardless of working directory
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -252,6 +253,8 @@ _pr_cooldown_cache = BoundedTTLCache(maxsize=1000, ttl=COOLDOWN_SECONDS)
 _pr_last_reviewed_sha = BoundedLRUCache(maxsize=1000)
 # Tracks the latest target commit SHA queued per PR to gracefully drop superseded intermediate jobs
 _pr_target_sha = BoundedLRUCache(maxsize=1000)
+# Tracks the latest structured review output per PR to avoid duplicate expensive LLM review runs on @hyperion apply-fixes
+_pr_last_review_output = BoundedLRUCache(maxsize=1000)
 
 
 
@@ -524,6 +527,10 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
 
         if isinstance(pydantic_output, PullRequestReviewOutput):
             review_markdown = format_markdown_review(pydantic_output, pr_identifier, diff_metadata=diff_meta)
+            # Cache the structured review output for fast, consistent retrieval during auto-fix
+            cache_key = f"{repo_name}#{pr_number}"
+            current_head = _pr_last_reviewed_sha.get(cache_key)
+            _pr_last_review_output.set(cache_key, (current_head, pydantic_output))
         else:
             review_markdown = str(crew_result)
 
@@ -591,26 +598,54 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
                 pass
 
 
-def generate_patched_file_content(file_path: str, original_content: str, issues: list) -> str:
+def generate_patched_file_content(
+    file_path: str,
+    original_content: str,
+    issues: list,
+    agent_fix_instructions: Optional[str] = None,
+) -> str:
     """
-    Synthesizes the updated file content by applying suggested fixes to the original file.
+    Synthesizes the updated file content by applying suggested fixes and architectural remediation directives to the original file.
     Validates Python files with AST parsing before returning.
     """
     from crewai import LLM
-    issues_desc = "\n".join([
-        f"- Line {getattr(i, 'line_number', '?')}: {getattr(i, 'title', '')}\n  Suggested fix:\n{getattr(i, 'suggested_fix', '')}"
-        for i in issues
-    ])
+    issues_desc_parts = []
+    for i in issues:
+        line_num = getattr(i, "line_number", None)
+        line_str = f"Line {line_num}: " if line_num else ""
+        category = getattr(i, "category", "SECURITY")
+        severity = getattr(i, "severity", "CRITICAL")
+        title = getattr(i, "title", "Issue")
+        impact = getattr(i, "exploit_or_impact", "")
+        fix = (getattr(i, "suggested_fix", "") or "").strip()
+
+        desc = f"- {line_str}[{severity} - {category}] {title}"
+        if impact:
+            desc += f"\n  Root Cause / Impact: {impact}"
+        if fix:
+            desc += f"\n  Suggested Replacement:\n{fix}"
+        issues_desc_parts.append(desc)
+
+    issues_desc = "\n\n".join(issues_desc_parts) if issues_desc_parts else "- Remediate security vulnerabilities, backdoors, and performance bottlenecks."
+
+    instructions_section = ""
+    if agent_fix_instructions:
+        instructions_section = f"### ARCHITECTURAL REMEDIATION DIRECTIVES:\n{agent_fix_instructions}\n\n"
+
     prompt = (
         f"You are Hyperion's automated code refactoring engine.\n"
-        f"Apply the following security and performance fixes to the file '{file_path}'.\n\n"
-        f"### ISSUES & SUGGESTED FIXES:\n{issues_desc}\n\n"
+        f"Apply the following security, performance, and architecture remediations to '{file_path}'.\n\n"
+        f"{instructions_section}"
+        f"### ISSUES TO REMEDIATE:\n{issues_desc}\n\n"
         f"### ORIGINAL FILE CONTENT:\n```\n{original_content}\n```\n\n"
         f"CRITICAL RULES:\n"
-        f"1. Return the COMPLETE, ENTIRE updated file content with the fixes cleanly incorporated.\n"
-        f"2. Preserve all existing unaffected code, functions, comments, and structure.\n"
-        f"3. Ensure the code is syntactically valid and has no compile or syntax errors.\n"
-        f"4. Do NOT wrap your response in markdown code blocks or backticks. Output ONLY the raw file content."
+        f"1. Return the COMPLETE, ENTIRE updated file content with all fixes cleanly incorporated.\n"
+        f"2. REMOVAL OF BACKDOORS & UNSAFE DIAGNOSTICS: If the issues or directives identify unsafe backdoor functions, unvalidated diagnostic endpoints, or dangerous eval/exec/os.system calls, remove them cleanly from the file.\n"
+        f"3. CREDENTIAL SECURITY: If hardcoded API keys or secrets are identified, remove them and replace them with standard environment variable lookups (e.g., os.getenv(...)).\n"
+        f"4. NON-BLOCKING ASYNC: If blocking synchronous I/O exists inside async routes, refactor to proper async calls or thread pool offloading.\n"
+        f"5. Preserve all legitimate, safe functions, routes, comments, and structure.\n"
+        f"6. Ensure the code is syntactically valid and has no compile or syntax errors.\n"
+        f"7. Do NOT wrap your response in markdown code blocks or backticks. Output ONLY the raw file content."
     )
     model_name = os.getenv("SYNTH_AGENT_MODEL", "gemini/gemini-2.5-flash")
     llm = LLM(model=model_name)
@@ -667,22 +702,38 @@ def generate_companion_unit_test(
     patched_content: str,
     issues: list,
     existing_test_content: Optional[str] = None,
+    agent_fix_instructions: Optional[str] = None,
 ) -> Optional[str]:
     """
     Generates or updates a focused companion unit test suite verifying the fixes applied to file_path.
     Validates Python test files with AST parsing to guarantee zero syntax errors.
     """
     from crewai import LLM
-    issues_summary = "\n".join([
-        f"- Line {getattr(i, 'line_number', '?')}: [{getattr(i, 'severity', 'HIGH')}] {getattr(i, 'title', '')}\n"
-        f"  Impact: {getattr(i, 'exploit_or_impact', '')}\n"
-        f"  Suggested Fix:\n{getattr(i, 'suggested_fix', '')}"
-        for i in issues
-    ])
+    issues_summary_parts = []
+    for i in issues:
+        line_num = getattr(i, "line_number", None)
+        line_str = f"Line {line_num}: " if line_num else ""
+        category = getattr(i, "category", "SECURITY")
+        severity = getattr(i, "severity", "CRITICAL")
+        title = getattr(i, "title", "Issue")
+        impact = getattr(i, "exploit_or_impact", "")
+        fix = (getattr(i, "suggested_fix", "") or "").strip()
+
+        desc = f"- {line_str}[{severity}] {title}\n  Impact: {impact}"
+        if fix:
+            desc += f"\n  Suggested Fix:\n{fix}"
+        issues_summary_parts.append(desc)
+
+    issues_summary = "\n\n".join(issues_summary_parts) if issues_summary_parts else "- Security & reliability fixes applied."
+
+    instructions_prompt = ""
+    if agent_fix_instructions:
+        instructions_prompt = f"### REMEDIATION DIRECTIVES APPLIED:\n{agent_fix_instructions}\n\n"
 
     prompt = (
         f"You are Hyperion's automated QA & Security Verification Engine.\n"
         f"A code patch was just applied to '{file_path}' to remediate the following security/performance issues:\n\n"
+        f"{instructions_prompt}"
         f"### RESOLVED ISSUES:\n{issues_summary}\n\n"
         f"### PATCHED SOURCE CODE ({file_path}):\n```\n{patched_content[:8000]}\n```\n\n"
     )
@@ -693,8 +744,8 @@ def generate_companion_unit_test(
         prompt += (
             f"Generate a concise, self-contained companion test suite using pytest.\n"
             f"Objectives:\n"
-            f"1. VULNERABILITY REPRODUCTION & REGRESSION ASSERTION: Include test cases specifically asserting that the vulnerability/bottleneck is neutralized (e.g., malicious inputs like SQLi, SSRF, path traversal '../', or bad bounds are safely rejected or handled).\n"
-            f"2. HAPPY-PATH INVARIANT: Assert that legitimate, valid inputs continue to function as expected without regression.\n"
+            f"1. VULNERABILITY REPRODUCTION & REGRESSION ASSERTION: Include test cases specifically asserting that the vulnerability/bottleneck is neutralized (e.g., malicious inputs like SQLi, SSRF, path traversal '../', or bad bounds are safely rejected or handled, and removed backdoor/unsafe endpoints return 404 or cannot be called).\n"
+            f"2. HAPPY-PATH INVARIANT: Assert that legitimate, valid inputs and safe production endpoints continue to function as expected without regression.\n"
             f"3. ISOLATED & HERMETIC: Mock any external network, file I/O, or database calls using unittest.mock or pytest fixtures so the test executes instantly in CI without external dependencies.\n"
         )
     prompt += (
@@ -727,6 +778,44 @@ def generate_companion_unit_test(
     except Exception as exc:
         logger.exception(f"Failed to generate companion test for {file_path}: {exc}")
         return None
+
+
+def _safe_generate_patched_content(
+    file_path: str, original_content: str, issues: list, instructions: Optional[str] = None
+) -> str:
+    """Invokes generate_patched_file_content safely supporting optional agent directives across test mocks."""
+    sig = inspect.signature(generate_patched_file_content)
+    if "agent_fix_instructions" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        try:
+            return generate_patched_file_content(file_path, original_content, issues, agent_fix_instructions=instructions)
+        except TypeError:
+            pass
+    return generate_patched_file_content(file_path, original_content, issues)
+
+
+def _safe_generate_companion_test(
+    file_path: str,
+    original_content: str,
+    patched_content: str,
+    issues: list,
+    existing_test: Optional[str] = None,
+    instructions: Optional[str] = None,
+) -> Optional[str]:
+    """Invokes generate_companion_unit_test safely supporting optional agent directives across test mocks."""
+    sig = inspect.signature(generate_companion_unit_test)
+    if "agent_fix_instructions" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        try:
+            return generate_companion_unit_test(
+                file_path,
+                original_content,
+                patched_content,
+                issues,
+                existing_test_content=existing_test,
+                agent_fix_instructions=instructions,
+            )
+        except TypeError:
+            pass
+    return generate_companion_unit_test(file_path, original_content, patched_content, issues, existing_test_content=existing_test)
 
 
 def process_explain_job(repo_name: str, pr_number: int, query: str, requester: str, installation_id: Optional[int] = None) -> None:
@@ -798,12 +887,22 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
     status_comment_id = comment_tool.post_initial_review_comment(repo_name, pr_number)
 
     try:
-        # 3. Fetch PR diff & run review crew to discover findings
-        diff_tool = GitHubPRDiffTool(auth_token=auth_token)
-        diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
-        crew_runner = PRReviewCrew()
-        crew_result = crew_runner.crew().kickoff(inputs={"diff_content": diff_content})
-        pydantic_output = getattr(crew_result, "pydantic", None)
+        # 3. Retrieve review findings: reuse cached review for this head_sha if available, or kickoff review crew
+        cache_key = f"{repo_name}#{pr_number}"
+        cached_entry = _pr_last_review_output.get(cache_key)
+        pydantic_output = None
+        if cached_entry and isinstance(cached_entry, tuple) and len(cached_entry) == 2:
+            cached_sha, cached_review = cached_entry
+            if cached_sha and cached_sha == head_sha and isinstance(cached_review, PullRequestReviewOutput):
+                logger.info(f"⚡ Reusing cached review findings for {repo_name} PR #{pr_number}@{head_sha[:7]}")
+                pydantic_output = cached_review
+
+        if not pydantic_output:
+            diff_tool = GitHubPRDiffTool(auth_token=auth_token)
+            diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
+            crew_runner = PRReviewCrew()
+            crew_result = crew_runner.crew().kickoff(inputs={"diff_content": diff_content})
+            pydantic_output = getattr(crew_result, "pydantic", None)
 
         if not isinstance(pydantic_output, PullRequestReviewOutput) or not pydantic_output.issues:
             msg = f"## ⚡ Hyperion Code Review · Auto-Fix\n\n🎉 **No actionable issues detected to remediate on `{head_ref}`.**"
@@ -813,14 +912,25 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
                 comment_tool._run(repo_name, pr_number, msg)
             return
 
-        # 4. Group issues by file_path
+        # 4. Group issues by file_path (supporting line replacements and architectural / structural remediations)
         issues_by_file: Dict[str, list] = {}
         for issue in pydantic_output.issues:
-            if issue.file_path and issue.suggested_fix:
-                issues_by_file.setdefault(issue.file_path, []).append(issue)
+            if issue.file_path:
+                clean_path = issue.file_path.strip().lstrip("./")
+                issues_by_file.setdefault(clean_path, []).append(issue)
+
+        # Incorporate target_files and directives from agent_fix_prompt
+        agent_instructions = ""
+        if pydantic_output.agent_fix_prompt:
+            agent_instructions = getattr(pydantic_output.agent_fix_prompt, "prompt_instructions", "") or ""
+            target_files = getattr(pydantic_output.agent_fix_prompt, "target_files", []) or []
+            for tf in target_files:
+                clean_tf = str(tf).strip().lstrip("./")
+                if clean_tf and clean_tf not in issues_by_file:
+                    issues_by_file[clean_tf] = []
 
         if not issues_by_file:
-            msg = f"## ⚡ Hyperion Code Review · Auto-Fix\n\n⚠️ **No code replacements available in review findings.**"
+            msg = f"## ⚡ Hyperion Code Review · Auto-Fix\n\n🎉 **No actionable issues detected to remediate on `{head_ref}`.**"
             if status_comment_id and isinstance(status_comment_id, int):
                 comment_tool.update_review_comment(repo_name, pr_number, status_comment_id, msg)
             else:
@@ -854,7 +964,7 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
                 continue
 
             original_content, blob_sha = file_data
-            updated_content = generate_patched_file_content(file_path, original_content, issues)
+            updated_content = _safe_generate_patched_content(file_path, original_content, issues, agent_instructions)
 
             if updated_content == original_content:
                 logger.info(f"No changes generated for {file_path}")
@@ -879,12 +989,13 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
                     existing_test_content = existing_test_data[0] if existing_test_data else None
                     existing_test_sha = existing_test_data[1] if existing_test_data else None
 
-                    companion_test_code = generate_companion_unit_test(
+                    companion_test_code = _safe_generate_companion_test(
                         file_path=file_path,
                         original_content=original_content,
                         patched_content=updated_content,
                         issues=issues,
-                        existing_test_content=existing_test_content,
+                        existing_test=existing_test_content,
+                        instructions=agent_instructions,
                     )
 
                     if companion_test_code:
