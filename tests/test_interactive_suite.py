@@ -1019,4 +1019,117 @@ async def test_create_pull_request_async_success_and_fallback(monkeypatch):
     assert patch_called is True
 
 
+def test_process_autofix_job_handles_empty_suggested_fix_and_reuses_cache(monkeypatch):
+    """
+    Verify process_autofix_job successfully creates a remediation PR even when
+    findings contain empty suggested_fix (e.g. whole-function removals, backdoors, hardcoded secrets),
+    and correctly reuses cached review findings.
+    """
+    from src.pr_review_crew.webhook_server import process_autofix_job, _pr_last_review_output
+    from src.pr_review_crew.schemas import PullRequestReviewOutput, CodeIssue, AgentFixPrompt
+
+    repo = "mannmavani1/Content_Research_Agent"
+    pr_num = 12
+    head_sha = "d02e5834c65e9a48b4a6f6dffb4d688cb29c4ed3"
+
+    # Pre-populate review cache with findings having empty suggested_fix (matching PR #12)
+    cached_output = PullRequestReviewOutput(
+        pr_summary="High-risk endpoints with critical security flaws and hardcoded secrets.",
+        security_score=0,
+        performance_score=0,
+        confidence_score=100,
+        merge_recommendation="REQUEST_CHANGES",
+        issues=[
+            CodeIssue(
+                file_path="backend/routers/ingestion_router.py",
+                line_number=223,
+                category="SECURITY",
+                severity="CRITICAL",
+                title="OS Command Injection",
+                exploit_or_impact="The use of os.system allows command injection.",
+                suggested_fix="",
+            ),
+            CodeIssue(
+                file_path="backend/config/settings.py",
+                line_number=45,
+                category="SECURITY",
+                severity="CRITICAL",
+                title="Hardcoded Credentials",
+                exploit_or_impact="API keys hardcoded in settings.py.",
+                suggested_fix="",
+            ),
+        ],
+        agent_fix_prompt=AgentFixPrompt(
+            target_files=["backend/routers/ingestion_router.py", "backend/config/settings.py"],
+            prompt_instructions="1. Remove unsafe endpoints.\n2. Use os.getenv() for credentials.",
+            verification_checklist=["- [ ] Endpoints removed", "- [ ] No hardcoded secrets"],
+        ),
+    )
+    _pr_last_review_output.set(f"{repo}#{pr_num}", (head_sha, cached_output))
+
+    # Mock PR Details
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.get_pr_details",
+        lambda self, r, p: {
+            "head_ref": "test/ai-pr-reviewer-unsafe-changes",
+            "head_sha": head_sha,
+            "head_repo": repo,
+            "base_ref": "main",
+        },
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.post_initial_review_comment",
+        lambda self, r, p: 888,
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.create_branch",
+        lambda self, repo_name, branch_name, from_sha, auth_token=None: {"success": True, "branch": branch_name, "sha": from_sha},
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.webhook_server.generate_patched_file_content",
+        lambda file_path, original_content, issues, agent_fix_instructions=None: f"# patched {file_path}\n",
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.webhook_server.generate_companion_unit_test",
+        lambda file_path, original_content, patched_content, issues, existing_test_content=None, agent_fix_instructions=None: f"# test for {file_path}\n",
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.get_file_content_and_sha",
+        lambda self, r, fp, ref: ("# file content\n", "sha_file_1"),
+    )
+
+    commits_made = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.commit_file_to_branch",
+        lambda self, repo_name, branch, file_path, new_content, blob_sha=None, message="": (
+            commits_made.append({"file_path": file_path, "content": new_content})
+            or {"success": True, "commit_sha": "abc12345"}
+        ),
+    )
+
+    prs_created = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.create_pull_request",
+        lambda self, repo_name, title, head_branch, base_branch, body="", draft=False, auth_token=None: (
+            prs_created.append({"title": title, "head": head_branch, "base": base_branch})
+            or {"success": True, "pr_number": 99, "pr_url": "https://github.com/foo/bar/pull/99"}
+        ),
+    )
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool.update_review_comment",
+        lambda self, repo_name, pr_number, comment_id, review_body: "Updated",
+    )
+
+    # Execute auto-fix job
+    process_autofix_job(repo_name=repo, pr_number=pr_num, requester="mannmavani1")
+
+    # Assert that fixes were committed for both files despite suggested_fix being empty
+    committed_files = [c["file_path"] for c in commits_made]
+    assert "backend/routers/ingestion_router.py" in committed_files
+    assert "backend/config/settings.py" in committed_files
+    assert len(prs_created) == 1
+    assert prs_created[0]["base"] == "test/ai-pr-reviewer-unsafe-changes"
+
+
+
 
