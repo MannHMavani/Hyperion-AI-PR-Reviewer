@@ -9,7 +9,8 @@ from pydantic import BaseModel, Field
 
 class CodeIssue(BaseModel):
     file_path: str = Field(description="Relative path of the affected file")
-    line_number: Optional[int] = Field(None, description="Line number where issue originates")
+    line_number: Optional[int] = Field(None, description="Ending line number where the issue or replacement concludes")
+    start_line: Optional[int] = Field(None, description="Starting line number if the issue or replacement spans a multi-line block")
     category: Literal["SECURITY", "PERFORMANCE", "LOGIC", "ARCHITECTURE", "MAINTAINABILITY"] = Field(
         description="Issue domain classification"
     )
@@ -17,11 +18,17 @@ class CodeIssue(BaseModel):
         description="Severity level of the issue"
     )
     title: str = Field(description="Short, descriptive title of the flaw")
+    cwe_or_owasp: Optional[str] = Field(None, description="Taxonomy identifier, e.g. 'CWE-89' or 'OWASP A03:2021'")
     exploit_or_impact: str = Field(
         description="Technical root cause, exploit vector, or runtime failure mode"
     )
+    fix_rationale: Optional[str] = Field(None, description="1-sentence explanation of why the proposed fix works")
     suggested_fix: str = Field(
         description="Production-ready, copy-pasteable refactored code replacement"
+    )
+    required_imports: List[str] = Field(
+        default_factory=list,
+        description="List of prerequisite module imports required by suggested_fix, e.g. ['import anyio']"
     )
 
 

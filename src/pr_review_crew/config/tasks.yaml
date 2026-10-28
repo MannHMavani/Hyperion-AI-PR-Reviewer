@@ -30,9 +30,11 @@ security_audit_task:
     
     For any genuine findings, provide:
     - Flaw title and exact calibrated severity (CRITICAL, HIGH, MEDIUM, LOW)
-    - Affected file and line number
+    - Affected file, start_line (if multi-line block), and line_number
+    - Standard taxonomy identifier (e.g., CWE-89, CWE-22, CWE-79, OWASP A03:2021)
     - Technical exploit mechanism and root cause under untrusted input
-    - Production-grade refactored code snippet that completely resolves the issue
+    - Brief fix rationale explaining why the recommended replacement resolves the vulnerability
+    - Production-grade refactored code snippet that completely resolves the issue, noting any required imports
   expected_output: >
     Grounded security audit listing only verified vulnerabilities with exploit mechanics,
     calibrated severity classifications, and secure replacement code; OR an explicit PASS confirmation if the code is secure.
@@ -90,7 +92,7 @@ synthesis_task:
        - 'REQUEST_CHANGES' (Scores: <70):
          * RESERVED STRICTLY for verifiable, active CRITICAL or HIGH severity flaws with demonstrated exploit mechanisms or major breaking regressions.
          * NEVER request changes for theoretical noise, micro-optimizations, or minor hygiene tips.
-    5. CODE-ONLY SUGGESTED FIXES: In each issue, 'suggested_fix' is used directly as a GitHub 1-click '```suggestion' code replacement on that line. Therefore, 'suggested_fix' MUST contain ONLY exact, valid replacement code lines matching the indentation. NEVER write English prose, advice, or instructions (e.g., 'Refactor...', 'Replace...') in 'suggested_fix' (put explanations in 'exploit_or_impact'). If an issue cannot be resolved by directly replacing that line, leave 'suggested_fix' empty.
+    5. CODE-ONLY SUGGESTED FIXES & MULTI-LINE ACCURACY: In each issue, 'suggested_fix' is used directly as a GitHub 1-click '```suggestion' code replacement on that line or block. Therefore, 'suggested_fix' MUST contain ONLY exact, valid replacement code lines matching the indentation. NEVER write English prose, advice, or instructions (e.g., 'Refactor...', 'Replace...') in 'suggested_fix' (put explanations in 'exploit_or_impact' or 'fix_rationale'). For multi-line code block replacements, specify 'start_line' as the first line of the block and 'line_number' as the last line. Set 'cwe_or_owasp' (e.g., 'CWE-89') and list any new imports needed in 'required_imports' (e.g., ['import anyio']). If an issue cannot be resolved by directly replacing that line/block, leave 'suggested_fix' empty.
     6. Formulate an executive 1-2 sentence summary of the pull request.
     7. Compute objective, fair health scores:
        - security_score (0-100) — award 90-100 for clean code with no active vulnerabilities!
