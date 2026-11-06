@@ -93,7 +93,7 @@ synthesis_task:
          * RESERVED STRICTLY for verifiable, active CRITICAL or HIGH severity flaws with demonstrated exploit mechanisms or major breaking regressions.
          * NEVER request changes for theoretical noise, micro-optimizations, or minor hygiene tips.
     5. CODE-ONLY SUGGESTED FIXES & MULTI-LINE ACCURACY: In each issue, 'suggested_fix' is used directly as a GitHub 1-click '```suggestion' code replacement on that line or block. Therefore, 'suggested_fix' MUST contain ONLY exact, valid replacement code lines matching the indentation. NEVER write English prose, advice, or instructions (e.g., 'Refactor...', 'Replace...') in 'suggested_fix' (put explanations in 'exploit_or_impact' or 'fix_rationale'). For multi-line code block replacements, specify 'start_line' as the first line of the block and 'line_number' as the last line. Set 'cwe_or_owasp' (e.g., 'CWE-89') and list any new imports needed in 'required_imports' (e.g., ['import anyio']). If an issue cannot be resolved by directly replacing that line/block, leave 'suggested_fix' empty.
-    6. Formulate an executive 1-2 sentence summary of the pull request.
+    6. Formulate a precise, informative description of what the pull request does in 'pr_summary'. Clearly and concisely describe what the code changes accomplish, such as what schema fields, endpoints, functions, or behaviors were added, updated, or removed, and the exact functional intent (e.g. "The translations field within the ContentAddPayloadModel schema has been made a required attribute...").
     7. Compute objective, fair health scores:
        - security_score (0-100) — award 90-100 for clean code with no active vulnerabilities!
        - performance_score (0-100) — award 90-100 for clean, scalable code!

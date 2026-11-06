@@ -48,7 +48,7 @@ class AgentFixPrompt(BaseModel):
 
 class PullRequestReviewOutput(BaseModel):
     pr_summary: str = Field(
-        description="2-3 sentence executive summary explaining what the PR changes and key findings"
+        description="Precise description explaining what the code changes do and their functional intent"
     )
     merge_recommendation: Literal["APPROVE", "REQUEST_CHANGES", "COMMENT"] = Field(
         description="Final merge recommendation verdict"

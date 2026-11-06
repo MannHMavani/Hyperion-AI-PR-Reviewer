@@ -121,6 +121,8 @@ To ensure Hyperion can authenticate incoming webhooks and post reviews back to G
 | `GROQ_API_KEY` | Both | Optional | Free API Key from [Groq Console](https://console.groq.com/) for high-speed synthesis. |
 | `MAX_CONCURRENT_REVIEWS` | Both | Optional | Max simultaneous reviews (Default: `3`). Protects against LLM rate-limit exhaustion. |
 | `WEBHOOK_COOLDOWN_SECONDS` | Both | Optional | Deduplication cooldown per PR (Default: `180`). Prevents redundant reviews on rapid push bursts. |
+| `UPDATE_PR_DESCRIPTION` | Both | Optional | Automatically update PR description with AI summary (Default: `true`). |
+| `UPDATE_PR_DESCRIPTION_MODE` | Both | Optional | Mode for updating PR description: `empty` (default, only updates when blank) or `always`. |
 
 > [!WARNING]
 > **SECURITY WARNING:** Ensure your `.env` file is added to your `.gitignore`. Never commit your `GITHUB_TOKEN`, `GITHUB_WEBHOOK_SECRET`, or AI API keys to version control.
