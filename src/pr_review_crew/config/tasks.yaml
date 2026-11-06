@@ -94,16 +94,26 @@ synthesis_task:
          * NEVER request changes for theoretical noise, micro-optimizations, or minor hygiene tips.
     5. CODE-ONLY SUGGESTED FIXES & MULTI-LINE ACCURACY: In each issue, 'suggested_fix' is used directly as a GitHub 1-click '```suggestion' code replacement on that line or block. Therefore, 'suggested_fix' MUST contain ONLY exact, valid replacement code lines matching the indentation. NEVER write English prose, advice, or instructions (e.g., 'Refactor...', 'Replace...') in 'suggested_fix' (put explanations in 'exploit_or_impact' or 'fix_rationale'). For multi-line code block replacements, specify 'start_line' as the first line of the block and 'line_number' as the last line. Set 'cwe_or_owasp' (e.g., 'CWE-89') and list any new imports needed in 'required_imports' (e.g., ['import anyio']). If an issue cannot be resolved by directly replacing that line/block, leave 'suggested_fix' empty.
     6. Formulate a structured, comprehensive description of what the pull request does in 'pr_summary'. Start with a clear 1-2 sentence executive overview explaining the core intent and purpose of the PR, followed by a '### Key Changes' section with 3-5 concise bullet points detailing specifically what components, schemas, endpoints, or features were added, updated, or hardened, and their concrete functional behavior. Focus purely on what the changes accomplish without generic filler.
-    7. Compute objective, fair health scores:
+    7. BREAKING CHANGES DETECTION: Rigorously analyze the pull request diff for any backward-incompatible breaking changes:
+       - Newly required schema fields or request body attributes (e.g., an optional field made mandatory)
+       - Renamed, modified, or removed API endpoints, routes, methods, or parameters
+       - Database schema column alterations (e.g. type changes, dropped columns, newly added non-nullable constraints without defaults)
+       - Public function, method, or class signature modifications
+       If breaking changes exist, formulate a clear 1-2 sentence description in 'breaking_changes' explaining the exact break and caller migration impact. If fully backward-compatible, set 'breaking_changes' to null.
+    8. CONVENTIONAL COMMIT PR TITLE: Formulate a standardized, informative PR title in 'suggested_pr_title' following Conventional Commits (e.g., 'feat(api): require translations in ContentAddPayloadModel', 'fix(auth): prevent token refresh race condition').
+    9. CATEGORICAL SEMANTIC LABELS: Determine 2-4 applicable semantic labels in 'suggested_labels' from:
+       - Change types: 'feature', 'bugfix', 'refactor', 'dependencies', 'documentation', 'chore'
+       - Domain flags: 'security' (if vulnerabilities found), 'performance' (if bottlenecks found), 'breaking-change' (if breaking changes detected)
+    10. Compute objective, fair health scores:
        - security_score (0-100) — award 90-100 for clean code with no active vulnerabilities!
        - performance_score (0-100) — award 90-100 for clean, scalable code!
        - confidence_score (0-100)
-    8. If issues exist, draft a concise AGENT FIX PROMPT:
+    11. If issues exist, draft a concise AGENT FIX PROMPT:
        - Separate each numbered step onto a new line (1. ... \n2. ... \n3. ...); never write all steps on a single unbroken line.
        - Clear target files and exact logic replacements.
        - Compile a 3-5 item testable VERIFICATION CHECKLIST (`- [ ]`).
        If issues is empty ([]), provide an encouraging verification checklist confirming the clean state.
-    9. Note 2-3 positive highlights acknowledging good engineering practices observed in the PR diff.
+    12. Note 2-3 positive highlights acknowledging good engineering practices observed in the PR diff.
   expected_output: >
     A concise, high-signal PullRequestReviewOutput structure adhering strictly to the schema.
     If the code is clean, output an APPROVE recommendation with health scores >= 90 and an empty issues list.

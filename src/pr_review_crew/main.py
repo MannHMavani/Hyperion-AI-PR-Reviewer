@@ -207,6 +207,16 @@ def run():
         action="store_true",
         help="Update the GitHub PR description with an AI-generated summary (requires --repo and --pr)",
     )
+    parser.add_argument(
+        "--update-title",
+        action="store_true",
+        help="Standardize the GitHub PR title using Conventional Commits (requires --repo and --pr)",
+    )
+    parser.add_argument(
+        "--apply-labels",
+        action="store_true",
+        help="Apply semantic labels to the GitHub PR (requires --repo and --pr)",
+    )
     parser.add_argument("--server", action="store_true", help="Start the FastAPI GitHub webhook receiver server")
     args = parser.parse_args()
 
@@ -311,6 +321,24 @@ def run():
                 print(f"ℹ️ PR #{args.pr} description was preserved or not updated.")
         else:
             print("⚠️ Could not update PR description: structured review output not available.")
+
+    # Update PR title or apply labels if requested
+    if (args.update_title or args.apply_labels) and args.repo and args.pr:
+        if isinstance(pydantic_output, PullRequestReviewOutput):
+            print(f"\n🏷️ Updating PR #{args.pr} title/labels...")
+            from src.pr_review_crew.webhook_server import _maybe_update_pr_title_and_labels
+            tl_res = _maybe_update_pr_title_and_labels(
+                repo_name=args.repo,
+                pr_number=args.pr,
+                current_title=f"PR #{args.pr}",
+                pydantic_output=pydantic_output,
+            )
+            if tl_res.get("title_updated"):
+                print(f"✅ Title updated to: {tl_res.get('new_title')}")
+            if tl_res.get("labels_applied"):
+                print(f"✅ Applied labels: {', '.join(tl_res.get('labels', []))}")
+        else:
+            print("⚠️ Could not update title/labels: structured review output not available.")
 
 
 if __name__ == "__main__":
