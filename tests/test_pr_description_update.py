@@ -108,14 +108,11 @@ def test_build_pr_description_body_when_originally_empty(mock_pydantic_output, m
         original_body="",
     )
     assert "<!-- hyperion-ai-description -->" in body
-    assert "## 🤖 AI-Generated PR Summary" in body
+    assert "## 📝 Description" in body
     assert "Adds non-blocking connection pooling" in body
-    assert "| **Files Changed** | `2` |" in body
-    assert "| **Line Delta** | `+45 / -12` |" in body
-    assert "| **Security Health** | `90/100` |" in body
-    assert "| **Performance Health** | `92/100` |" in body
-    assert "APPROVE" in body
-    assert "src/connection.py" in body
+    # Verify no clutter/tables/file lists are added to the description
+    assert "| **Files Changed** |" not in body
+    assert "Key Areas Touched" not in body
 
 
 def test_build_pr_description_body_preserves_author_text(mock_pydantic_output, mock_diff_metadata):
