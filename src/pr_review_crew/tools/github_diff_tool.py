@@ -158,6 +158,7 @@ async def fetch_github_pr_diff_with_metadata_async(
                 ],
                 raw_diff_bytes=len(full_diff.encode("utf-8")),
                 input_tokens=(len(output) + 3) // 4,
+                pr_body=meta.get("body") or "",
             )
             return output, diff_metadata
     except Exception as e:
@@ -427,6 +428,41 @@ class PostGitHubCommentTool(BaseTool):
                 auth_token=tok,
             )
         )
+
+    def update_pr_description(
+        self,
+        repo_name: str,
+        pr_number: int,
+        new_body: str,
+        auth_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Synchronously updates a PR description (body field)."""
+        tok = auth_token or self.auth_token
+        return _run_async_safely(
+            update_pr_description_async(
+                repo_name=repo_name,
+                pr_number=pr_number,
+                new_body=new_body,
+                auth_token=tok,
+            )
+        )
+
+    async def aupdate_pr_description(
+        self,
+        repo_name: str,
+        pr_number: int,
+        new_body: str,
+        auth_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Asynchronously updates a PR description (body field)."""
+        tok = auth_token or self.auth_token
+        return await update_pr_description_async(
+            repo_name=repo_name,
+            pr_number=pr_number,
+            new_body=new_body,
+            auth_token=tok,
+        )
+
 
 
 async def get_pr_details_async(repo_name: str, pr_number: int, auth_token: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -765,6 +801,86 @@ async def create_pull_request_async(
     except Exception as exc:
         logger.error(f"Exception creating PR on {repo_name}: {exc}")
         return {"success": False, "error": str(exc)}
+
+
+async def update_pr_description_async(
+    repo_name: str,
+    pr_number: int,
+    new_body: str,
+    auth_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Updates the PR description (body field) using PATCH /repos/{repo}/pulls/{pr_number}.
+    Uses SSRFBlockingTransport and _get_github_headers.
+    Returns {"success": True} or {"success": False, "error": str}.
+    """
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
+
+    github_token = _resolve_token(auth_token)
+    if not github_token:
+        return {"success": False, "error": "No GitHub authentication token available."}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False
+        ) as client:
+            url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
+            resp = await client.patch(
+                url,
+                headers=_get_github_headers(github_token),
+                json={"body": new_body},
+            )
+            if resp.status_code == 200:
+                logger.info(f"Successfully updated PR #{pr_number} description on {repo_name}.")
+                return {"success": True}
+            else:
+                err = (
+                    f"Failed to update PR #{pr_number} description on '{repo_name}': "
+                    f"HTTP {resp.status_code} - {resp.text}"
+                )
+                logger.error(err)
+                return {"success": False, "error": err}
+    except Exception as exc:
+        logger.error(f"Exception updating PR #{pr_number} description on {repo_name}: {exc}")
+        return {"success": False, "error": str(exc)}
+
+
+class UpdatePRDescriptionInput(BaseModel):
+    repo_name: str = Field(description="Full repository name, e.g. 'octocat/Hello-World'")
+    pr_number: int = Field(description="Pull request number, e.g. 42")
+    new_body: str = Field(description="New markdown body to set as the PR description")
+
+
+class UpdatePRDescriptionTool(BaseTool):
+    name: str = "update_pr_description"
+    description: str = (
+        "Updates the GitHub pull request description (body) field directly via the GitHub API. "
+        "Call this to set or update the PR's description with an informative summary."
+    )
+    args_schema: Type[BaseModel] = UpdatePRDescriptionInput
+    auth_token: Optional[str] = None
+
+    def _run(
+        self, repo_name: str, pr_number: int, new_body: str, auth_token: Optional[str] = None
+    ) -> str:
+        tok = auth_token or self.auth_token
+        result = _run_async_safely(
+            update_pr_description_async(repo_name, pr_number, new_body, auth_token=tok)
+        )
+        if result.get("success"):
+            return f"✅ PR #{pr_number} description updated on {repo_name}."
+        return f"❌ {result.get('error', 'Unknown error')}"
+
+    async def _arun(
+        self, repo_name: str, pr_number: int, new_body: str, auth_token: Optional[str] = None
+    ) -> str:
+        tok = auth_token or self.auth_token
+        result = await update_pr_description_async(repo_name, pr_number, new_body, auth_token=tok)
+        if result.get("success"):
+            return f"✅ PR #{pr_number} description updated on {repo_name}."
+        return f"❌ {result.get('error', 'Unknown error')}"
+
 
 
 def parse_valid_diff_lines(diff_text: str) -> Dict[str, Set[int]]:

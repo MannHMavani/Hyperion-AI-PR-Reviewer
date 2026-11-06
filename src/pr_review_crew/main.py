@@ -202,6 +202,11 @@ def run():
     parser.add_argument("--base", type=str, default="main", help="Base branch for local diff (default: 'main')")
     parser.add_argument("--diff-file", type=str, help="Path to a raw git diff file to review")
     parser.add_argument("--post-comment", action="store_true", help="Post review comment directly to GitHub PR")
+    parser.add_argument(
+        "--update-description",
+        action="store_true",
+        help="Update the GitHub PR description with an AI-generated summary (requires --repo and --pr)",
+    )
     parser.add_argument("--server", action="store_true", help="Start the FastAPI GitHub webhook receiver server")
     args = parser.parse_args()
 
@@ -213,6 +218,7 @@ def run():
 
     diff_content = ""
     pr_identifier = "Review"
+    diff_metadata = None
 
     # Option 1: GitHub PR
     if args.repo and args.pr:
@@ -220,6 +226,7 @@ def run():
         print(f"\n📥 Fetching PR diff for {pr_identifier} via PyGithub...")
         tool = GitHubPRDiffTool()
         diff_content = tool._run(repo_name=args.repo, pr_number=args.pr)
+        diff_metadata = tool.last_metadata
         if diff_content.startswith("Error"):
             print(f"❌ {diff_content}")
             sys.exit(1)
@@ -262,7 +269,7 @@ def run():
     # Extract Pydantic output
     pydantic_output = getattr(result, "pydantic", None)
     if isinstance(pydantic_output, PullRequestReviewOutput):
-        review_md = format_markdown_review(pydantic_output, pr_identifier)
+        review_md = format_markdown_review(pydantic_output, pr_identifier, diff_metadata=diff_metadata)
     else:
         # Fallback if raw text returned
         review_md = str(result)
@@ -283,6 +290,27 @@ def run():
             comment_body=review_md
         )
         print(f"ℹ️ {comment_res}")
+
+    # Update PR description if requested
+    if args.update_description:
+        if not (args.repo and args.pr):
+            print("⚠️ --update-description requires both --repo and --pr to be specified.")
+        elif isinstance(pydantic_output, PullRequestReviewOutput):
+            print(f"\n📝 Updating PR #{args.pr} description if eligible...")
+            from src.pr_review_crew.webhook_server import _maybe_update_pr_description
+            updated = _maybe_update_pr_description(
+                repo_name=args.repo,
+                pr_number=args.pr,
+                pr_title=f"PR #{args.pr}",
+                pydantic_output=pydantic_output,
+                diff_meta=diff_metadata or PRDiffMetadata(),
+            )
+            if updated:
+                print(f"✅ PR #{args.pr} description updated successfully.")
+            else:
+                print(f"ℹ️ PR #{args.pr} description was preserved or not updated.")
+        else:
+            print("⚠️ Could not update PR description: structured review output not available.")
 
 
 if __name__ == "__main__":
