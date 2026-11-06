@@ -86,5 +86,6 @@ class PRDiffMetadata(BaseModel):
     raw_diff_bytes: int = Field(0, description="Byte size of the unified git diff payload")
     input_tokens: int = Field(0, description="Estimated/native token count of the diff content")
     execution_duration_sec: float = Field(0.0, description="Total pipeline execution latency in seconds")
+    pr_body: str = Field("", description="Original PR description/body text")
 
 
