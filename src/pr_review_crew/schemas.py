@@ -76,6 +76,18 @@ class PullRequestReviewOutput(BaseModel):
         default_factory=list,
         description="Positive engineering practices observed in the PR diff"
     )
+    breaking_changes: Optional[str] = Field(
+        None,
+        description="Details of any backward-incompatible breaking changes (e.g. modified API contracts, newly required fields, removed or altered DB columns), or None if backward-compatible"
+    )
+    suggested_pr_title: Optional[str] = Field(
+        None,
+        description="Standardized Conventional Commit title for the PR, e.g. 'feat(api): require translations in ContentAddPayloadModel'"
+    )
+    suggested_labels: List[str] = Field(
+        default_factory=list,
+        description="Categorical semantic labels to apply to the PR (e.g. ['feature', 'breaking-change', 'security'])"
+    )
 
 
 class PRDiffMetadata(BaseModel):

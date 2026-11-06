@@ -33,6 +33,10 @@ from src.pr_review_crew.tools.github_diff_tool import (
     PostGitHubCommentTool,
     UpdatePRDescriptionTool,
     update_pr_description_async,
+    UpdatePRTitleTool,
+    update_pr_title_async,
+    AddPRLabelsTool,
+    add_pr_labels_async,
     build_inline_comments,
     parse_valid_diff_lines,
 )
@@ -477,10 +481,104 @@ def _build_pr_description_body(
         "<!-- hyperion-ai-description -->",
         "## 📝 Description",
         "",
-        summary_text,
     ])
 
+    # Inject breaking change alert if detected
+    if getattr(pydantic_output, "breaking_changes", None):
+        clean_break = pydantic_output.breaking_changes.strip()
+        if clean_break:
+            lines.extend([
+                "> [!WARNING]",
+                f"> **Breaking Change:** {clean_break}",
+                "",
+            ])
+
+    lines.append(summary_text)
+
     return "\n".join(lines)
+
+
+def is_generic_pr_title(title: str) -> bool:
+    """
+    Returns True if a PR title is uninformative or lacks Conventional Commit syntax.
+    Examples: 'Update file.py', 'WIP', 'Fixes', 'Changes', 'Patch', or bare branch name.
+    """
+    if not title or not title.strip():
+        return True
+    clean = title.strip().lower()
+    generic_words = {"update", "changes", "patch", "wip", "fix", "fixes", "bugfix", "chore", "new", "test"}
+    if clean in generic_words or clean.startswith("update ") or len(clean) < 8:
+        return True
+    # Check if it lacks conventional commit pattern e.g. 'feat(...):' or 'fix:'
+    has_conventional = bool(re.match(r"^[a-z]+(\([a-zA-Z0-9_\-.]+\))?:\s+\S+", title.strip()))
+    return not has_conventional
+
+
+def _maybe_update_pr_title_and_labels(
+    repo_name: str,
+    pr_number: int,
+    current_title: str,
+    pydantic_output: PullRequestReviewOutput,
+    auth_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Conditionally standardizes the PR title and applies semantic labels.
+    - Title updating controlled by AUTO_UPDATE_PR_TITLE ('generic' [default], 'always', or 'false').
+    - Labeling controlled by AUTO_APPLY_PR_LABELS (default: 'true').
+    """
+    results: Dict[str, Any] = {"title_updated": False, "labels_applied": False, "labels": []}
+
+    # 1. Update Title
+    title_mode = os.getenv("AUTO_UPDATE_PR_TITLE", "generic").lower().strip()
+    suggested_title = getattr(pydantic_output, "suggested_pr_title", None)
+    if suggested_title and suggested_title.strip() and title_mode != "false":
+        should_update = (title_mode == "always") or (
+            title_mode == "generic" and is_generic_pr_title(current_title)
+        )
+        clean_suggested = suggested_title.strip()
+        if should_update and clean_suggested.lower() != current_title.strip().lower():
+            logger.info(
+                f"Standardizing PR #{pr_number} title on {repo_name} from '{current_title}' to '{clean_suggested}'"
+            )
+            from src.pr_review_crew.tools.github_diff_tool import _run_async_safely
+            res = _run_async_safely(
+                update_pr_title_async(
+                    repo_name=repo_name,
+                    pr_number=pr_number,
+                    new_title=clean_suggested,
+                    auth_token=auth_token,
+                )
+            )
+            if res.get("success"):
+                results["title_updated"] = True
+                results["new_title"] = clean_suggested
+            else:
+                logger.warning(f"Failed to update title for PR #{pr_number} on {repo_name}: {res.get('error')}")
+
+    # 2. Add Labels
+    if os.getenv("AUTO_APPLY_PR_LABELS", "true").lower() in ("true", "1", "yes"):
+        labels = list(getattr(pydantic_output, "suggested_labels", []) or [])
+        # If breaking changes detected, enforce breaking-change label
+        if getattr(pydantic_output, "breaking_changes", None) and "breaking-change" not in labels:
+            labels.append("breaking-change")
+        if labels:
+            logger.info(f"Applying semantic labels {labels} to PR #{pr_number} on {repo_name}")
+            from src.pr_review_crew.tools.github_diff_tool import _run_async_safely
+            res = _run_async_safely(
+                add_pr_labels_async(
+                    repo_name=repo_name,
+                    pr_number=pr_number,
+                    labels=labels,
+                    auth_token=auth_token,
+                )
+            )
+            if res.get("success"):
+                results["labels_applied"] = True
+                results["labels"] = labels
+            else:
+                logger.warning(f"Failed to apply labels to PR #{pr_number} on {repo_name}: {res.get('error')}")
+
+    return results
 
 
 def _maybe_update_pr_description(
@@ -699,6 +797,20 @@ def process_pr_review_job(repo_name: str, pr_number: int, pr_title: str, install
             except Exception as desc_exc:
                 logger.warning(
                     f"Non-fatal error updating PR description for {repo_name} PR #{pr_number}: {desc_exc}"
+                )
+
+            # Step 4b: Standardize PR title and apply semantic labels
+            try:
+                _maybe_update_pr_title_and_labels(
+                    repo_name=repo_name,
+                    pr_number=pr_number,
+                    current_title=pr_title,
+                    pydantic_output=pydantic_output,
+                    auth_token=auth_token,
+                )
+            except Exception as title_label_exc:
+                logger.warning(
+                    f"Non-fatal error updating title or labels for {repo_name} PR #{pr_number}: {title_label_exc}"
                 )
 
         # Step 5: If there are line-specific issues, submit inline annotations via GitHub Reviews API

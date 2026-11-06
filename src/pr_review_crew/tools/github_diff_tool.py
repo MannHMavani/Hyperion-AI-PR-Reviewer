@@ -159,6 +159,8 @@ async def fetch_github_pr_diff_with_metadata_async(
                 raw_diff_bytes=len(full_diff.encode("utf-8")),
                 input_tokens=(len(output) + 3) // 4,
                 pr_body=meta.get("body") or "",
+                head_branch=meta.get("head", {}).get("ref", ""),
+                base_branch=meta.get("base", {}).get("ref", ""),
             )
             return output, diff_metadata
     except Exception as e:
@@ -462,6 +464,34 @@ class PostGitHubCommentTool(BaseTool):
             new_body=new_body,
             auth_token=tok,
         )
+
+    def update_pr_title(
+        self, repo_name: str, pr_number: int, new_title: str, auth_token: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Synchronously updates a PR title."""
+        tok = auth_token or self.auth_token
+        return _run_async_safely(update_pr_title_async(repo_name, pr_number, new_title, auth_token=tok))
+
+    async def aupdate_pr_title(
+        self, repo_name: str, pr_number: int, new_title: str, auth_token: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Asynchronously updates a PR title."""
+        tok = auth_token or self.auth_token
+        return await update_pr_title_async(repo_name, pr_number, new_title, auth_token=tok)
+
+    def add_pr_labels(
+        self, repo_name: str, pr_number: int, labels: List[str], auth_token: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Synchronously applies labels to a PR."""
+        tok = auth_token or self.auth_token
+        return _run_async_safely(add_pr_labels_async(repo_name, pr_number, labels, auth_token=tok))
+
+    async def aadd_pr_labels(
+        self, repo_name: str, pr_number: int, labels: List[str], auth_token: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Asynchronously applies labels to a PR."""
+        tok = auth_token or self.auth_token
+        return await add_pr_labels_async(repo_name, pr_number, labels, auth_token=tok)
 
 
 
@@ -879,6 +909,167 @@ class UpdatePRDescriptionTool(BaseTool):
         result = await update_pr_description_async(repo_name, pr_number, new_body, auth_token=tok)
         if result.get("success"):
             return f"✅ PR #{pr_number} description updated on {repo_name}."
+        return f"❌ {result.get('error', 'Unknown error')}"
+
+
+async def update_pr_title_async(
+    repo_name: str,
+    pr_number: int,
+    new_title: str,
+    auth_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Updates the PR title using PATCH /repos/{repo}/pulls/{pr_number}.
+    Uses SSRFBlockingTransport and _get_github_headers.
+    Returns {"success": True} or {"success": False, "error": str}.
+    """
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
+
+    github_token = _resolve_token(auth_token)
+    if not github_token:
+        return {"success": False, "error": "No GitHub authentication token available."}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False
+        ) as client:
+            url = f"https://api.github.com/repos/{repo_name}/pulls/{pr_number}"
+            resp = await client.patch(
+                url,
+                headers=_get_github_headers(github_token),
+                json={"title": new_title},
+            )
+            if resp.status_code == 200:
+                logger.info(f"Successfully updated PR #{pr_number} title on {repo_name} to '{new_title}'.")
+                return {"success": True}
+            else:
+                err = (
+                    f"Failed to update PR #{pr_number} title on '{repo_name}': "
+                    f"HTTP {resp.status_code} - {resp.text}"
+                )
+                logger.error(err)
+                return {"success": False, "error": err}
+    except Exception as exc:
+        logger.error(f"Exception updating PR #{pr_number} title on {repo_name}: {exc}")
+        return {"success": False, "error": str(exc)}
+
+
+async def add_pr_labels_async(
+    repo_name: str,
+    pr_number: int,
+    labels: List[str],
+    auth_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Adds labels to a PR using POST /repos/{repo}/issues/{pr_number}/labels.
+    Uses SSRFBlockingTransport and _get_github_headers.
+    Returns {"success": True, "labels": [...]} or {"success": False, "error": str}.
+    """
+    if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
+        return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
+
+    if not labels:
+        return {"success": True, "labels": []}
+
+    github_token = _resolve_token(auth_token)
+    if not github_token:
+        return {"success": False, "error": "No GitHub authentication token available."}
+
+    try:
+        async with httpx.AsyncClient(
+            transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False
+        ) as client:
+            url = f"https://api.github.com/repos/{repo_name}/issues/{pr_number}/labels"
+            resp = await client.post(
+                url,
+                headers=_get_github_headers(github_token),
+                json={"labels": labels},
+            )
+            if resp.status_code in (200, 201):
+                logger.info(f"Successfully applied labels {labels} to PR #{pr_number} on {repo_name}.")
+                return {"success": True, "labels": labels}
+            else:
+                err = (
+                    f"Failed to add labels to PR #{pr_number} on '{repo_name}': "
+                    f"HTTP {resp.status_code} - {resp.text}"
+                )
+                logger.error(err)
+                return {"success": False, "error": err}
+    except Exception as exc:
+        logger.error(f"Exception adding labels to PR #{pr_number} on {repo_name}: {exc}")
+        return {"success": False, "error": str(exc)}
+
+
+class UpdatePRTitleInput(BaseModel):
+    repo_name: str = Field(description="Full repository name, e.g. 'octocat/Hello-World'")
+    pr_number: int = Field(description="Pull request number, e.g. 42")
+    new_title: str = Field(description="New title to set for the PR")
+
+
+class UpdatePRTitleTool(BaseTool):
+    name: str = "update_pr_title"
+    description: str = (
+        "Updates the GitHub pull request title directly via the GitHub API. "
+        "Use this to standardize the PR title to follow Conventional Commits format."
+    )
+    args_schema: Type[BaseModel] = UpdatePRTitleInput
+    auth_token: Optional[str] = None
+
+    def _run(
+        self, repo_name: str, pr_number: int, new_title: str, auth_token: Optional[str] = None
+    ) -> str:
+        tok = auth_token or self.auth_token
+        result = _run_async_safely(
+            update_pr_title_async(repo_name, pr_number, new_title, auth_token=tok)
+        )
+        if result.get("success"):
+            return f"✅ PR #{pr_number} title updated on {repo_name}."
+        return f"❌ {result.get('error', 'Unknown error')}"
+
+    async def _arun(
+        self, repo_name: str, pr_number: int, new_title: str, auth_token: Optional[str] = None
+    ) -> str:
+        tok = auth_token or self.auth_token
+        result = await update_pr_title_async(repo_name, pr_number, new_title, auth_token=tok)
+        if result.get("success"):
+            return f"✅ PR #{pr_number} title updated on {repo_name}."
+        return f"❌ {result.get('error', 'Unknown error')}"
+
+
+class AddPRLabelsInput(BaseModel):
+    repo_name: str = Field(description="Full repository name, e.g. 'octocat/Hello-World'")
+    pr_number: int = Field(description="Pull request number, e.g. 42")
+    labels: List[str] = Field(description="List of label names to apply to the pull request")
+
+
+class AddPRLabelsTool(BaseTool):
+    name: str = "add_pr_labels"
+    description: str = (
+        "Applies categorical and semantic labels to a GitHub pull request via the GitHub API. "
+        "Labels are automatically created if they do not exist."
+    )
+    args_schema: Type[BaseModel] = AddPRLabelsInput
+    auth_token: Optional[str] = None
+
+    def _run(
+        self, repo_name: str, pr_number: int, labels: List[str], auth_token: Optional[str] = None
+    ) -> str:
+        tok = auth_token or self.auth_token
+        result = _run_async_safely(
+            add_pr_labels_async(repo_name, pr_number, labels, auth_token=tok)
+        )
+        if result.get("success"):
+            return f"✅ Applied labels {labels} to PR #{pr_number} on {repo_name}."
+        return f"❌ {result.get('error', 'Unknown error')}"
+
+    async def _arun(
+        self, repo_name: str, pr_number: int, labels: List[str], auth_token: Optional[str] = None
+    ) -> str:
+        tok = auth_token or self.auth_token
+        result = await add_pr_labels_async(repo_name, pr_number, labels, auth_token=tok)
+        if result.get("success"):
+            return f"✅ Applied labels {labels} to PR #{pr_number} on {repo_name}."
         return f"❌ {result.get('error', 'Unknown error')}"
 
 
