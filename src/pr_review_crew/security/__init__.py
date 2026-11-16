@@ -6,6 +6,10 @@ from src.pr_review_crew.security.ssrf_transport import (
     SSRFBlockingTransport,
     is_ip_forbidden,
 )
+from src.pr_review_crew.security.file_security import (
+    enforce_file_permissions_0600,
+    load_secure_dotenv,
+)
 
 __all__ = [
     "CodeSecurityValidator",
@@ -14,4 +18,6 @@ __all__ = [
     "AsyncPinningTransport",
     "SSRFBlockingTransport",
     "is_ip_forbidden",
+    "enforce_file_permissions_0600",
+    "load_secure_dotenv",
 ]

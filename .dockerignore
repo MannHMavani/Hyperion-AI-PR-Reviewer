@@ -1,15 +1,66 @@
+# ==============================================================================
+# Docker Build Context Exclusions (SEC-07 Hardening)
+# Prevents sensitive credentials, private keys, and build bloat in container images
+# ==============================================================================
+
+# Virtual environments
 .venv/
+venv/
+ENV/
+env/
+
+# Python Bytecode, Caches & Build Artifacts
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+
+# Git & Repository Metadata
 .git/
 .gitignore
 .dockerignore
+.gitattributes
+
+# Test, Coverage & IDE Caches
 .pytest_cache/
 .coverage
 htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+.idea/
+.vscode/
 .DS_Store
+
+# Secrets, Environment Files & Credentials (SEC-07)
 .env
-.env.example
+.env.*
+!.env.example
+*.pem
+*.key
+*.cert
+*.crt
+*.p12
+*.pfx
+*.pkcs12
+*.id_rsa
+*.id_ed25519
+id_rsa
+id_ed25519
+secrets/
+*.kdbx
+credentials.json
+service-account*.json
+token.json
+client_secret*.json
+
+# Logs & Temporary Files
 *.log
+*.tmp
+*.bak
+*.swp
+*~

@@ -20,8 +20,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from dotenv import load_dotenv
-load_dotenv(PROJECT_ROOT / ".env")
+from src.pr_review_crew.security.file_security import load_secure_dotenv
+load_secure_dotenv(PROJECT_ROOT / ".env")
 
 from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Header, status
 from fastapi.responses import JSONResponse
@@ -80,7 +80,7 @@ from concurrent.futures import ThreadPoolExecutor
 # Configuration settings
 WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 COOLDOWN_SECONDS = int(os.getenv("WEBHOOK_COOLDOWN_SECONDS", "180"))  # 3-minute cooldown default
-MAX_BODY_SIZE = 1024 * 1024  # 1 MiB payload limit to prevent memory exhaustion DoS
+MAX_BODY_SIZE = int(os.getenv("MAX_WEBHOOK_BODY_SIZE", 1024 * 1024))  # 1 MiB payload limit default (SEC-05)
 MAX_CONCURRENT_REVIEWS = int(os.getenv("MAX_CONCURRENT_REVIEWS", "3"))  # Bounded concurrency
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
@@ -306,6 +306,65 @@ def verify_signature(payload_body: bytes, signature_header: Optional[str], secre
 
     expected_signature = f"sha256={computed_hash}"
     return hmac.compare_digest(expected_signature, signature_header)
+
+
+async def read_limited_request_body(request: Request, max_size: int = MAX_BODY_SIZE) -> bytes:
+    """
+    Safely reads request body with incremental streaming size enforcement (SEC-05).
+    Rejects payloads exceeding max_size immediately without buffering excess bytes into RAM,
+    preventing memory exhaustion DoS from chunked transfer payloads.
+    Caches the body into request._body for downstream Starlette/FastAPI reuse.
+    """
+    # 1. Fast path: check Content-Length header if present
+    content_length_header = request.headers.get("Content-Length")
+    if content_length_header is not None:
+        try:
+            content_length = int(content_length_header)
+            if content_length < 0:
+                logger.warning(f"Payload rejected: Negative Content-Length ({content_length}).")
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid Content-Length header: value cannot be negative.",
+                )
+            if content_length > max_size:
+                logger.warning(f"Payload rejected: Content-Length ({content_length}) exceeds {max_size} bytes limit.")
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail="Payload size exceeds 1 MiB limit.",
+                )
+        except ValueError:
+            logger.warning(f"Payload rejected: Non-numeric Content-Length ('{content_length_header}').")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid Content-Length header: must be an integer.",
+            )
+
+    # 2. Check if body was already read and cached on request
+    if hasattr(request, "_body") and request._body is not None:
+        if len(request._body) > max_size:
+            logger.warning(f"Payload rejected: Cached body length ({len(request._body)}) exceeds {max_size} bytes.")
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Payload size exceeds 1 MiB limit.",
+            )
+        return request._body
+
+    # 3. Stream incrementally enforcing max_size byte-by-byte
+    chunks = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        total_bytes += len(chunk)
+        if total_bytes > max_size:
+            logger.warning(f"Payload rejected: Streamed body exceeded limit of {max_size} bytes.")
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Payload size exceeds 1 MiB limit.",
+            )
+        chunks.append(chunk)
+
+    raw_body = b"".join(chunks)
+    request._body = raw_body
+    return raw_body
 
 
 async def run_crew_kickoff_in_executor(crew_instance: Any, inputs: dict) -> Any:
@@ -1407,22 +1466,8 @@ async def github_webhook(
     - Filters pull_request events ('opened', 'synchronize', 'reopened').
     - Dispatches async background review task and immediately responds with 202 Accepted.
     """
-    # 0. Payload Size Protection (Reject bodies > 1 MiB)
-    content_length = request.headers.get("Content-Length")
-    if content_length and int(content_length) > MAX_BODY_SIZE:
-        logger.warning(f"Payload rejected: Content-Length ({content_length}) exceeds {MAX_BODY_SIZE} bytes.")
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail="Payload size exceeds 1 MiB limit.",
-        )
-
-    raw_body = await request.body()
-    if len(raw_body) > MAX_BODY_SIZE:
-        logger.warning(f"Payload rejected: body length ({len(raw_body)}) exceeds {MAX_BODY_SIZE} bytes.")
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail="Payload size exceeds 1 MiB limit.",
-        )
+    # 0. Payload Size Protection (Reject bodies > 1 MiB with streaming protection against chunked DoS, SEC-05)
+    raw_body = await read_limited_request_body(request, MAX_BODY_SIZE)
 
     # 1. Signature Verification using hmac.compare_digest and GITHUB_WEBHOOK_SECRET
     current_secret = os.getenv("GITHUB_WEBHOOK_SECRET") or WEBHOOK_SECRET

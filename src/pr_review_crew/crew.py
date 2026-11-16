@@ -9,14 +9,14 @@ import ipaddress
 import socket
 from urllib.parse import urlparse
 import httpx
-from dotenv import load_dotenv
+from src.pr_review_crew.security.file_security import load_secure_dotenv
 from crewai import Agent, Crew, Process, Task, LLM
 from crewai.project import CrewBase, agent, crew, task
 from src.pr_review_crew.schemas import PullRequestReviewOutput
 from src.pr_review_crew.tools.github_diff_tool import GitHubPRDiffTool, PostGitHubCommentTool
 from src.pr_review_crew.tools.local_git_tool import LocalGitDiffTool
 
-load_dotenv()
+load_secure_dotenv()
 
 # Suppress benign token-estimation warning from BaseLLM
 logging.getLogger("crewai.llms.base_llm").setLevel(logging.ERROR)
