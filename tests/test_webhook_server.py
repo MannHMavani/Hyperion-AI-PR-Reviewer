@@ -9,6 +9,7 @@ import json
 import hmac
 import hashlib
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 # Add project root to sys.path
@@ -17,6 +18,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.pr_review_crew.webhook_server import (
     app,
     _pr_cooldown_cache,
+    _comment_cooldown_cache,
     _pr_last_reviewed_sha,
     _pr_target_sha,
     BoundedLRUCache,
@@ -33,6 +35,7 @@ def setup_environment(monkeypatch):
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
     monkeypatch.setattr("src.pr_review_crew.webhook_server.WEBHOOK_SECRET", TEST_SECRET)
     _pr_cooldown_cache.clear()
+    _comment_cooldown_cache.clear()
     _pr_last_reviewed_sha.clear()
     _pr_target_sha.clear()
 
@@ -264,6 +267,98 @@ def test_webhook_oversized_payload_rejected():
     )
     assert response.status_code == 413
     assert "exceeds 1 MiB limit" in response.json()["detail"]
+
+
+@pytest.mark.anyio
+async def test_webhook_chunked_streaming_oversized_payload_rejected():
+    """SEC-05: Chunked streaming payload without Content-Length is rejected with 413 without full buffering."""
+    from httpx import AsyncClient, ASGITransport
+
+    async def chunk_generator():
+        # Yield two 600KB chunks (total 1.2 MB > 1 MiB)
+        yield b"X" * (600 * 1024)
+        yield b"Y" * (600 * 1024)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        response = await ac.post(
+            "/webhook",
+            content=chunk_generator(),
+            headers={
+                "Content-Type": "application/json",
+                "X-GitHub-Event": "pull_request",
+                "X-Hub-Signature-256": "sha256=invalid",
+            },
+        )
+    # The size limit check happens BEFORE signature verification, so it aborts with 413
+    assert response.status_code == 413
+    assert "exceeds 1 MiB limit" in response.json()["detail"]
+
+
+def test_webhook_invalid_content_length_rejected():
+    """SEC-05: Non-numeric or negative Content-Length returns 400 Bad Request."""
+    # 1. Non-numeric Content-Length
+    res1 = client.post(
+        "/webhook",
+        content=b"{}",
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": "not-an-integer",
+            "X-GitHub-Event": "pull_request",
+        },
+    )
+    assert res1.status_code == 400
+    assert "Content-Length" in res1.json()["detail"]
+
+    # 2. Negative Content-Length
+    res2 = client.post(
+        "/webhook",
+        content=b"{}",
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": "-50",
+            "X-GitHub-Event": "pull_request",
+        },
+    )
+    assert res2.status_code == 400
+    assert "cannot be negative" in res2.json()["detail"]
+
+
+@pytest.mark.anyio
+async def test_read_limited_request_body_early_termination():
+    """SEC-05: Stream reader terminates immediately and never requests remaining chunks."""
+    from starlette.requests import Request
+    from src.pr_review_crew.webhook_server import read_limited_request_body
+
+    chunks_yielded = []
+
+    async def mock_receive():
+        # First chunk 600 KB
+        if len(chunks_yielded) == 0:
+            chunks_yielded.append(1)
+            return {"type": "http.request", "body": b"A" * 600000, "more_body": True}
+        # Second chunk 600 KB (overflows 1 MB)
+        elif len(chunks_yielded) == 1:
+            chunks_yielded.append(2)
+            return {"type": "http.request", "body": b"B" * 600000, "more_body": True}
+        # Third chunk should NEVER be reached!
+        else:
+            chunks_yielded.append(3)
+            return {"type": "http.request", "body": b"C" * 600000, "more_body": False}
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/webhook",
+        "headers": [],
+    }
+    mock_request = Request(scope, receive=mock_receive)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await read_limited_request_body(mock_request, max_size=1024 * 1024)
+
+    assert exc_info.value.status_code == 413
+    assert 3 not in chunks_yielded  # Chunk 3 was never read or requested!
 
 
 def test_bounded_ttl_cache_eviction():

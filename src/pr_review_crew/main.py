@@ -13,8 +13,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from dotenv import load_dotenv
-load_dotenv(PROJECT_ROOT / ".env")
+from src.pr_review_crew.security.file_security import load_secure_dotenv
+load_secure_dotenv(PROJECT_ROOT / ".env")
 
 from typing import Optional
 from src.pr_review_crew.crew import PRReviewCrew

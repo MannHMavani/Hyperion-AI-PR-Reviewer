@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 import httpx
 import jwt
 
-from src.pr_review_crew.tools.github_diff_tool import SSRFBlockingTransport
+from src.pr_review_crew.security.ssrf_transport import SSRFBlockingTransport
 
 logger = logging.getLogger("hyperion_app_auth")
 

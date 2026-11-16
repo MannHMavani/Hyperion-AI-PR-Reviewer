@@ -9,14 +9,14 @@ import ipaddress
 import socket
 from urllib.parse import urlparse
 import httpx
-from dotenv import load_dotenv
+from src.pr_review_crew.security.file_security import load_secure_dotenv
 from crewai import Agent, Crew, Process, Task, LLM
 from crewai.project import CrewBase, agent, crew, task
 from src.pr_review_crew.schemas import PullRequestReviewOutput
 from src.pr_review_crew.tools.github_diff_tool import GitHubPRDiffTool, PostGitHubCommentTool
 from src.pr_review_crew.tools.local_git_tool import LocalGitDiffTool
 
-load_dotenv()
+load_secure_dotenv()
 
 # Suppress benign token-estimation warning from BaseLLM
 logging.getLogger("crewai.llms.base_llm").setLevel(logging.ERROR)
@@ -137,105 +137,12 @@ def is_safe_repository_url(url: str) -> bool:
         return False
 
 
-import typing
-import httpcore
-from httpcore._backends.sync import SyncBackend, SyncStream
-from httpcore._backends.anyio import AnyIOBackend, AnyIOStream
-import anyio
-
-
-class PinningSyncBackend(SyncBackend):
-    """Sync network backend that forces connection to the pre-resolved, validated IP."""
-
-    def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options: typing.Iterable = None,
-    ) -> httpcore.NetworkStream:
-        try:
-            addr_info = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
-            resolved_ip = addr_info[0][4][0]
-            ip_obj = ipaddress.ip_address(resolved_ip)
-        except Exception as exc:
-            raise httpcore.ConnectError(f"DNS resolution failed for '{host}': {exc}")
-
-        if (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_reserved
-            or ip_obj.is_multicast
-        ):
-            raise httpcore.ConnectError(
-                f"SSRF blocked: Hostname '{host}' resolved to forbidden IP '{resolved_ip}'"
-            )
-
-        address = (resolved_ip, port)
-        source_address = None if local_address is None else (local_address, 0)
-        sock = socket.create_connection(address, timeout, source_address=source_address)
-        if socket_options:
-            for option in socket_options:
-                sock.setsockopt(*option)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return SyncStream(sock)
-
-
-class AsyncPinningBackend(AnyIOBackend):
-    """Async network backend that forces connection to the pre-resolved, validated IP."""
-
-    async def connect_tcp(
-        self,
-        host: str,
-        port: int,
-        timeout: float | None = None,
-        local_address: str | None = None,
-        socket_options: typing.Iterable = None,
-    ) -> httpcore.AsyncNetworkStream:
-        try:
-            addr_info = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
-            resolved_ip = addr_info[0][4][0]
-            ip_obj = ipaddress.ip_address(resolved_ip)
-        except Exception as exc:
-            raise httpcore.ConnectError(f"DNS resolution failed for '{host}': {exc}")
-
-        if (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_reserved
-            or ip_obj.is_multicast
-        ):
-            raise httpcore.ConnectError(
-                f"SSRF blocked: Hostname '{host}' resolved to forbidden IP '{resolved_ip}'"
-            )
-
-        stream = await anyio.connect_tcp(resolved_ip, port, local_address=local_address)
-        return AnyIOStream(stream)
-
-
-class PinningTransport(httpx.HTTPTransport):
-    """
-    SSRF-hardened HTTPTransport that enforces DNS resolution validation and forces
-    TCP connection directly to the verified IP address, preventing DNS rebinding (TOCTOU) attacks.
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._pool._network_backend = PinningSyncBackend()
-
-
-class AsyncPinningTransport(httpx.AsyncHTTPTransport):
-    """
-    SSRF-hardened AsyncHTTPTransport that enforces DNS resolution validation and forces
-    TCP connection directly to the verified IP address, preventing DNS rebinding (TOCTOU) attacks.
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._pool._network_backend = AsyncPinningBackend()
+from src.pr_review_crew.security.ssrf_transport import (
+    PinningSyncBackend,
+    AsyncPinningBackend,
+    PinningTransport,
+    AsyncPinningTransport,
+)
 
 
 
