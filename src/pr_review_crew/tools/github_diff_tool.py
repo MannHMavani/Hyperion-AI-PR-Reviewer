@@ -25,36 +25,7 @@ logger = logging.getLogger("pr_review_tools")
 REPO_NAME_PATTERN = re.compile(r"^(?!.*\.\.)[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
 
 
-class SSRFBlockingTransport(httpx.AsyncHTTPTransport):
-    """
-    SSRF-hardened AsyncHTTPTransport using ipaddress and socket.gethostbyname
-    to validate host IPs before request execution.
-    Rejects private, loopback, link-local, reserved, and multicast IP ranges.
-    """
-
-    def __init__(self, *args, **kwargs):
-        kwargs.setdefault("verify", True)
-        super().__init__(*args, **kwargs)
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        host = request.url.host
-        try:
-            resolved_ip = socket.gethostbyname(host)
-            ip_obj = ipaddress.ip_address(resolved_ip)
-            if (
-                ip_obj.is_private
-                or ip_obj.is_loopback
-                or ip_obj.is_link_local
-                or ip_obj.is_reserved
-                or ip_obj.is_multicast
-            ):
-                raise httpx.ConnectError(
-                    f"SSRF blocked: Host '{host}' resolved to forbidden IP '{resolved_ip}'"
-                )
-        except (socket.gaierror, socket.error) as exc:
-            raise httpx.ConnectError(f"DNS resolution failed for '{host}': {exc}")
-
-        return await super().handle_async_request(request)
+from src.pr_review_crew.security.ssrf_transport import SSRFBlockingTransport, AsyncPinningTransport
 
 
 def _get_github_headers(token: str, accept: str = "application/vnd.github.v3+json") -> Dict[str, str]:

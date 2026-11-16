@@ -85,6 +85,18 @@ MAX_CONCURRENT_REVIEWS = int(os.getenv("MAX_CONCURRENT_REVIEWS", "3"))  # Bounde
 SERVER_PORT = int(os.getenv("PORT", "8000"))
 SERVER_HOST = os.getenv("HOST", "0.0.0.0")
 
+# Comment command settings (SEC-04 Hardening: Role authorization & rate limiting)
+COMMENT_COOLDOWN_SECONDS = int(os.getenv("COMMENT_COOLDOWN_SECONDS", "30"))
+DEFAULT_ALLOWED_COMMENT_ROLES = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+def get_allowed_comment_roles() -> set[str]:
+    """Returns the set of authorized GitHub author_association roles allowed to trigger bot commands."""
+    raw = os.getenv("ALLOWED_COMMENT_ROLES")
+    if raw:
+        return {r.strip().upper() for r in raw.split(",") if r.strip()}
+    return set(DEFAULT_ALLOWED_COMMENT_ROLES)
+
 # Concurrency controls:
 # 1. Global asyncio.Semaphore(3) to limit concurrent CrewAI executions
 _global_review_semaphore = asyncio.Semaphore(3)
@@ -261,6 +273,8 @@ _pr_last_reviewed_sha = BoundedLRUCache(maxsize=1000)
 _pr_target_sha = BoundedLRUCache(maxsize=1000)
 # Tracks the latest structured review output per PR to avoid duplicate expensive LLM review runs on @hyperion apply-fixes
 _pr_last_review_output = BoundedLRUCache(maxsize=1000)
+# Tracks command invocation timestamps per PR/command to prevent rapid duplicate command spam (SEC-04)
+_comment_cooldown_cache = BoundedTTLCache(maxsize=1000, ttl=COMMENT_COOLDOWN_SECONDS)
 
 
 
@@ -1079,14 +1093,19 @@ def _safe_generate_companion_test(
 def process_explain_job(repo_name: str, pr_number: int, query: str, requester: str, installation_id: Optional[int] = None) -> None:
     """Answers developer questions about the PR review findings using LLM."""
     auth_token = app_auth_manager.get_active_token(installation_id)
-    logger.info(f"💡 Processing @hyperion-code-review explain for {repo_name} PR #{pr_number} by @{requester}: '{query}'")
+    # Sanitize and bound query to prevent prompt injection and token exhaustion (SEC-04)
+    sanitized_query = re.sub(r"[\r\n\t]+", " ", str(query)).strip()[:500]
+    if not sanitized_query:
+        sanitized_query = "Explain the findings and recommendations on this pull request."
+
+    logger.info(f"💡 Processing @hyperion-code-review explain for {repo_name} PR #{pr_number} by @{requester}: '{sanitized_query}'")
     comment_tool = PostGitHubCommentTool(auth_token=auth_token)
     diff_tool = GitHubPRDiffTool(auth_token=auth_token)
     diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
 
     prompt = (
         f"You are Hyperion, an expert Principal Security & Architecture Reviewer.\n"
-        f"A developer (@{requester}) asked on PR #{pr_number}: '{query}'\n\n"
+        f"A developer (@{requester}) asked on PR #{pr_number}: '{sanitized_query}'\n\n"
         f"Here is the pull request diff for context:\n{diff_content[:10000]}\n\n"
         f"Provide a helpful, concise, constructive response answering their question. "
         f"Explain the technical reasoning clearly and provide actionable recommendations. "
@@ -1099,7 +1118,7 @@ def process_explain_job(repo_name: str, pr_number: int, query: str, requester: s
         explanation = llm.call(prompt)
         reply_body = (
             f"## ⚡ Hyperion Code Review · Q&A\n\n"
-            f"@{requester} asked: *\"{query}\"*\n\n"
+            f"@{requester} asked: *\"{sanitized_query}\"*\n\n"
             f"---\n\n"
             f"{explanation}"
         )
@@ -1366,7 +1385,9 @@ async def health_check():
         "github_token_set": token_configured,
         "github_app_configured": app_configured,
         "cooldown_seconds": COOLDOWN_SECONDS,
+        "comment_cooldown_seconds": COMMENT_COOLDOWN_SECONDS,
         "active_cooldowns_tracked": len(_pr_cooldown_cache),
+        "active_comment_cooldowns_tracked": len(_comment_cooldown_cache),
         "active_prs_tracked": len(_pr_last_reviewed_sha),
     }
 
@@ -1498,8 +1519,8 @@ async def github_webhook(
                 detail="Invalid repository format or missing PR number.",
             )
 
-        # Check authorization: user must be collaborator, member, owner, or author
-        allowed_roles = {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR"}
+        # Check authorization: user must have a trusted maintainer role (SEC-04: Least privilege)
+        allowed_roles = get_allowed_comment_roles()
         if author_association not in allowed_roles:
             logger.warning(f"Unauthorized @hyperion-code-review command attempt by '{sender_login}' (role: {author_association})")
             return JSONResponse(
@@ -1510,11 +1531,41 @@ async def github_webhook(
         # Command matching:
         # 1. @hyperion-code-review apply-fixes (also accepts @hyperion)
         if re.search(r"@(?:hyperion-code-review|hyperion)\s+apply-fixes\b", comment_body, re.I):
+            cmd_type = "apply-fixes"
+            cmd_cache_key = f"{repo_name}#{pr_number}#{cmd_type}"
+            now = time.time()
+            last_cmd_time = _comment_cooldown_cache.get(cmd_cache_key, 0.0)
+            if now - last_cmd_time < COMMENT_COOLDOWN_SECONDS:
+                remaining = int(COMMENT_COOLDOWN_SECONDS - (now - last_cmd_time))
+                logger.warning(f"Cooldown active for '{cmd_type}' on {repo_name} PR #{pr_number} ({remaining}s remaining). Skipping.")
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={
+                        "status": "skipped",
+                        "reason": f"Command '{cmd_type}' cooldown active ({remaining}s remaining). Rapid duplicate requests ignored.",
+                        "repository": repo_name,
+                        "pr_number": pr_number,
+                    },
+                )
+            _comment_cooldown_cache[cmd_cache_key] = now
+
             logger.info(f"Received '@hyperion-code-review apply-fixes' command from {sender_login} on {repo_name} PR #{pr_number}")
-            if installation_id is not None:
-                background_tasks.add_task(process_autofix_job, repo_name, pr_number, sender_login, installation_id)
-            else:
-                background_tasks.add_task(process_autofix_job, repo_name, pr_number, sender_login)
+
+            async def async_command_autofix_dispatcher(repo: str, pr: int, requester: str, inst_id: Optional[int] = None) -> None:
+                pr_key = f"{repo}#{pr}"
+                pr_lock = get_pr_lock(pr_key)
+                async with pr_lock:
+                    async with _global_review_semaphore:
+                        loop = asyncio.get_running_loop()
+                        try:
+                            if inst_id is not None:
+                                await loop.run_in_executor(_review_executor, process_autofix_job, repo, pr, requester, inst_id)
+                            else:
+                                await loop.run_in_executor(_review_executor, process_autofix_job, repo, pr, requester)
+                        except Exception as exc:
+                            logger.exception(f"Background autofix failed for {repo} PR #{pr}: {exc}")
+
+            background_tasks.add_task(async_command_autofix_dispatcher, repo_name, pr_number, sender_login, installation_id)
             return {
                 "status": "accepted",
                 "command": "apply-fixes",
@@ -1526,6 +1577,24 @@ async def github_webhook(
 
         # 2. @hyperion-code-review review / re-review (also accepts @hyperion)
         elif re.search(r"@(?:hyperion-code-review|hyperion)\s+(?:review|re-review)\b", comment_body, re.I):
+            cmd_type = "review"
+            cmd_cache_key = f"{repo_name}#{pr_number}#{cmd_type}"
+            now = time.time()
+            last_cmd_time = _comment_cooldown_cache.get(cmd_cache_key, 0.0)
+            if now - last_cmd_time < COMMENT_COOLDOWN_SECONDS:
+                remaining = int(COMMENT_COOLDOWN_SECONDS - (now - last_cmd_time))
+                logger.warning(f"Cooldown active for '{cmd_type}' on {repo_name} PR #{pr_number} ({remaining}s remaining). Skipping.")
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={
+                        "status": "skipped",
+                        "reason": f"Command '{cmd_type}' cooldown active ({remaining}s remaining). Rapid duplicate requests ignored.",
+                        "repository": repo_name,
+                        "pr_number": pr_number,
+                    },
+                )
+            _comment_cooldown_cache[cmd_cache_key] = now
+
             logger.info(f"Received '@hyperion-code-review review' command from {sender_login} on {repo_name} PR #{pr_number}")
             cache_key = f"{repo_name}#{pr_number}"
             if cache_key in _pr_cooldown_cache:
@@ -1541,10 +1610,13 @@ async def github_webhook(
                 async with pr_lock:
                     async with _global_review_semaphore:
                         loop = asyncio.get_running_loop()
-                        if inst_id is not None:
-                            await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title, inst_id)
-                        else:
-                            await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
+                        try:
+                            if inst_id is not None:
+                                await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title, inst_id)
+                            else:
+                                await loop.run_in_executor(_review_executor, process_pr_review_job, repo, pr, title)
+                        except Exception as exc:
+                            logger.exception(f"Background command review failed for {repo} PR #{pr}: {exc}")
 
             background_tasks.add_task(async_command_review_dispatcher, repo_name, pr_number, pr_title, installation_id)
             return {
@@ -1556,15 +1628,49 @@ async def github_webhook(
                 "message": f"On-demand review queued for {repo_name} PR #{pr_number}",
             }
 
-        # 3. @hyperion-code-review explain <topic> (also accepts @hyperion)
-        explain_match = re.search(r"@(?:hyperion-code-review|hyperion)\s+explain(?:\s+(.+))?$", comment_body, re.I)
+        # 3. @hyperion-code-review explain <topic> (also accepts @hyperion, multiline support via re.DOTALL)
+        explain_match = re.search(r"@(?:hyperion-code-review|hyperion)\s+explain(?:\s+(.+))?$", comment_body, re.IGNORECASE | re.DOTALL)
         if explain_match:
-            query = explain_match.group(1) or "Explain the findings and recommendations on this pull request."
+            cmd_type = "explain"
+            cmd_cache_key = f"{repo_name}#{pr_number}#{cmd_type}"
+            now = time.time()
+            last_cmd_time = _comment_cooldown_cache.get(cmd_cache_key, 0.0)
+            if now - last_cmd_time < COMMENT_COOLDOWN_SECONDS:
+                remaining = int(COMMENT_COOLDOWN_SECONDS - (now - last_cmd_time))
+                logger.warning(f"Cooldown active for '{cmd_type}' on {repo_name} PR #{pr_number} ({remaining}s remaining). Skipping.")
+                return JSONResponse(
+                    status_code=status.HTTP_200_OK,
+                    content={
+                        "status": "skipped",
+                        "reason": f"Command '{cmd_type}' cooldown active ({remaining}s remaining). Rapid duplicate requests ignored.",
+                        "repository": repo_name,
+                        "pr_number": pr_number,
+                    },
+                )
+            _comment_cooldown_cache[cmd_cache_key] = now
+
+            raw_query = explain_match.group(1) or "Explain the findings and recommendations on this pull request."
+            query = re.sub(r"[\r\n\t]+", " ", raw_query).strip()[:500]
+            if not query:
+                query = "Explain the findings and recommendations on this pull request."
+
             logger.info(f"Received '@hyperion-code-review explain' from {sender_login} on {repo_name} PR #{pr_number}: {query}")
-            if installation_id is not None:
-                background_tasks.add_task(process_explain_job, repo_name, pr_number, query, sender_login, installation_id)
-            else:
-                background_tasks.add_task(process_explain_job, repo_name, pr_number, query, sender_login)
+
+            async def async_command_explain_dispatcher(repo: str, pr: int, q: str, requester: str, inst_id: Optional[int] = None) -> None:
+                pr_key = f"{repo}#{pr}"
+                pr_lock = get_pr_lock(pr_key)
+                async with pr_lock:
+                    async with _global_review_semaphore:
+                        loop = asyncio.get_running_loop()
+                        try:
+                            if inst_id is not None:
+                                await loop.run_in_executor(_review_executor, process_explain_job, repo, pr, q, requester, inst_id)
+                            else:
+                                await loop.run_in_executor(_review_executor, process_explain_job, repo, pr, q, requester)
+                        except Exception as exc:
+                            logger.exception(f"Background explain failed for {repo} PR #{pr}: {exc}")
+
+            background_tasks.add_task(async_command_explain_dispatcher, repo_name, pr_number, query, sender_login, installation_id)
             return {
                 "status": "accepted",
                 "command": "explain",

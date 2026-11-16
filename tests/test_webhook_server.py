@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.pr_review_crew.webhook_server import (
     app,
     _pr_cooldown_cache,
+    _comment_cooldown_cache,
     _pr_last_reviewed_sha,
     _pr_target_sha,
     BoundedLRUCache,
@@ -33,6 +34,7 @@ def setup_environment(monkeypatch):
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
     monkeypatch.setattr("src.pr_review_crew.webhook_server.WEBHOOK_SECRET", TEST_SECRET)
     _pr_cooldown_cache.clear()
+    _comment_cooldown_cache.clear()
     _pr_last_reviewed_sha.clear()
     _pr_target_sha.clear()
 
