@@ -105,7 +105,7 @@ _review_executor = ThreadPoolExecutor(
 
 
 # Strict repository pattern to prevent SSRF and path traversal
-REPO_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
+REPO_NAME_PATTERN = re.compile(r"^(?!.*\.\.)[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
 
 
 def validate_repo_name(repo_name: str) -> bool:
@@ -924,8 +924,14 @@ def determine_companion_test_path(source_file_path: str) -> Optional[str]:
     """
     Determines an idiomatic companion test file path for a modified source file.
     Returns None if the source file is already a test, documentation, or non-code file.
+    Enforces strict path sanitization.
     """
-    clean = source_file_path.strip().replace("\\", "/")
+    from src.pr_review_crew.security.path_validator import validate_and_sanitize_repo_path
+    safe_source = validate_and_sanitize_repo_path(source_file_path)
+    if not safe_source:
+        return None
+
+    clean = safe_source
     parts = clean.split("/")
     filename = parts[-1]
     name_without_ext, ext = os.path.splitext(filename)
@@ -938,13 +944,15 @@ def determine_companion_test_path(source_file_path: str) -> Optional[str]:
         return None
 
     if ext_lower == ".py":
-        return f"tests/test_autofix_{name_without_ext}.py"
+        candidate = f"tests/test_autofix_{name_without_ext}.py"
     elif ext_lower in {".js", ".ts", ".jsx", ".tsx"}:
-        return f"tests/test_autofix_{name_without_ext}.test{ext_lower}"
+        candidate = f"tests/test_autofix_{name_without_ext}.test{ext_lower}"
     elif ext_lower == ".go":
-        return f"{os.path.dirname(clean)}/{name_without_ext}_autofix_test.go" if os.path.dirname(clean) else f"{name_without_ext}_autofix_test.go"
+        candidate = f"{os.path.dirname(clean)}/{name_without_ext}_autofix_test.go" if os.path.dirname(clean) else f"{name_without_ext}_autofix_test.go"
+    else:
+        return None
 
-    return None
+    return validate_and_sanitize_repo_path(candidate)
 
 
 def generate_companion_unit_test(
@@ -1019,11 +1027,10 @@ def generate_companion_unit_test(
             test_code = test_code[:-3].rstrip()
 
         if file_path.endswith(".py"):
-            import ast
-            try:
-                ast.parse(test_code)
-            except SyntaxError as e:
-                logger.warning(f"Generated companion test for {file_path} failed AST check: {e}")
+            from src.pr_review_crew.security.code_sandbox import CodeSecurityValidator
+            is_safe, violations = CodeSecurityValidator.validate(test_code)
+            if not is_safe:
+                logger.warning(f"Generated companion test for {file_path} failed security/AST check: {violations}")
                 return None
         return test_code
     except Exception as exc:
@@ -1163,11 +1170,15 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
                 comment_tool._run(repo_name, pr_number, msg)
             return
 
-        # 4. Group issues by file_path (supporting line replacements and architectural / structural remediations)
+        # 4. Group issues by file_path (strictly sanitizing and verifying paths)
+        from src.pr_review_crew.security.path_validator import validate_and_sanitize_repo_path
         issues_by_file: Dict[str, list] = {}
         for issue in pydantic_output.issues:
             if issue.file_path:
-                clean_path = issue.file_path.strip().lstrip("./")
+                clean_path = validate_and_sanitize_repo_path(issue.file_path)
+                if not clean_path:
+                    logger.warning(f"Skipping autofix issue with invalid/traversing file_path: '{issue.file_path}'")
+                    continue
                 issues_by_file.setdefault(clean_path, []).append(issue)
 
         # Incorporate target_files and directives from agent_fix_prompt
@@ -1176,8 +1187,11 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
             agent_instructions = getattr(pydantic_output.agent_fix_prompt, "prompt_instructions", "") or ""
             target_files = getattr(pydantic_output.agent_fix_prompt, "target_files", []) or []
             for tf in target_files:
-                clean_tf = str(tf).strip().lstrip("./")
-                if clean_tf and clean_tf not in issues_by_file:
+                clean_tf = validate_and_sanitize_repo_path(str(tf))
+                if not clean_tf:
+                    logger.warning(f"Skipping autofix target_file with invalid/traversing path: '{tf}'")
+                    continue
+                if clean_tf not in issues_by_file:
                     issues_by_file[clean_tf] = []
 
         if not issues_by_file:
@@ -1208,6 +1222,7 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
 
         # 6. For each file, fetch current content from GitHub, generate patch, and commit to fix_branch
         committed_files = []
+        suggested_companion_tests = []
         for file_path, issues in issues_by_file.items():
             file_data = comment_tool.get_file_content_and_sha(head_repo, file_path, fix_branch)
             if not file_data:
@@ -1250,16 +1265,20 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
                     )
 
                     if companion_test_code:
-                        test_commit_res = comment_tool.commit_file_to_branch(
-                            repo_name=head_repo,
-                            branch=fix_branch,
-                            file_path=test_file_path,
-                            new_content=companion_test_code,
-                            blob_sha=existing_test_sha,
-                            message=f"test(hyperion): add companion regression tests for {file_path}",
-                        )
-                        if test_commit_res.get("success"):
-                            committed_files.append((test_file_path, test_commit_res.get("commit_sha", "")[:7], "Companion Test 🧪"))
+                        auto_commit_tests = os.getenv("AUTO_COMMIT_COMPANION_TESTS", "true").lower() in ("true", "1", "yes")
+                        if auto_commit_tests:
+                            test_commit_res = comment_tool.commit_file_to_branch(
+                                repo_name=head_repo,
+                                branch=fix_branch,
+                                file_path=test_file_path,
+                                new_content=companion_test_code,
+                                blob_sha=existing_test_sha,
+                                message=f"test(hyperion): add companion regression tests for {file_path}",
+                            )
+                            if test_commit_res.get("success"):
+                                committed_files.append((test_file_path, test_commit_res.get("commit_sha", "")[:7], "Companion Test 🧪"))
+                        else:
+                            suggested_companion_tests.append((test_file_path, companion_test_code))
 
         # 7. Create Pull Request from fix_branch targeting head_ref and post final confirmation comment
         if committed_files:
@@ -1275,6 +1294,12 @@ def process_autofix_job(repo_name: str, pr_number: int, requester: str, installa
                 f"- **Full Inspection:** You can review the diff, run automated CI checks, and merge or close as you see fit.\n\n"
                 f"---\n*Generated automatically by Hyperion AI Code Reviewer in response to `@hyperion-code-review apply-fixes`.*"
             )
+            if suggested_companion_tests:
+                test_sections = [
+                    f"<details>\n<summary><code>{tp}</code> (Click to inspect)</summary>\n\n```python\n{tc}\n```\n</details>"
+                    for tp, tc in suggested_companion_tests
+                ]
+                pr_body += "\n\n### 🧪 Suggested Companion Unit Tests (Review & Copy):\n" + "\n\n".join(test_sections)
             pr_res = comment_tool.create_pull_request(
                 repo_name=head_repo,
                 title=pr_title,

@@ -22,7 +22,7 @@ from src.pr_review_crew.schemas import PRDiffMetadata
 logger = logging.getLogger("pr_review_tools")
 
 # Strict pattern for repository identifiers to prevent SSRF and path traversal
-REPO_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
+REPO_NAME_PATTERN = re.compile(r"^(?!.*\.\.)[a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.\-]+$")
 
 
 class SSRFBlockingTransport(httpx.AsyncHTTPTransport):
@@ -622,6 +622,7 @@ async def get_file_content_and_sha_async(
     """
     Fetches the raw file content and its blob SHA from GitHub API at the specified ref/branch.
     Returns (raw_content_str, blob_sha) or None if not found.
+    Enforces strict path sanitization to eliminate path traversal.
     """
     if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
         return None
@@ -629,9 +630,18 @@ async def get_file_content_and_sha_async(
     if not github_token:
         return None
 
+    from src.pr_review_crew.security.path_validator import validate_and_sanitize_repo_path
+    safe_path = validate_and_sanitize_repo_path(file_path)
+    if not safe_path:
+        logger.error(f"Rejected invalid or traversing file_path '{file_path}' in get_file_content_and_sha_async.")
+        return None
+
+    from urllib.parse import quote
+    clean_ref = quote(ref, safe="")
+
     try:
         async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
-            url = f"https://api.github.com/repos/{repo_name}/contents/{file_path}?ref={ref}"
+            url = f"https://api.github.com/repos/{repo_name}/contents/{safe_path}?ref={clean_ref}"
             resp = await client.get(url, headers=_get_github_headers(github_token))
             if resp.status_code == 200:
                 data = resp.json()
@@ -639,10 +649,10 @@ async def get_file_content_and_sha_async(
                 raw_b64 = data.get("content", "")
                 content = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
                 return content, blob_sha
-            logger.warning(f"File {file_path} not found at {ref} in {repo_name} (HTTP {resp.status_code})")
+            logger.warning(f"File {safe_path} not found at {ref} in {repo_name} (HTTP {resp.status_code})")
             return None
     except Exception as exc:
-        logger.error(f"Exception fetching file {file_path}: {exc}")
+        logger.error(f"Exception fetching file {safe_path}: {exc}")
         return None
 
 
@@ -658,9 +668,16 @@ async def commit_file_to_branch_async(
     """
     Commits an updated file directly to a branch via GitHub Contents API PUT /repos/{owner}/{repo}/contents/{path}.
     Returns {"success": True, "commit_sha": str} or {"success": False, "error": str}.
+    Enforces strict path sanitization to eliminate path traversal.
     """
     if not repo_name or not REPO_NAME_PATTERN.match(repo_name):
         return {"success": False, "error": f"Invalid repository format '{repo_name}'."}
+
+    from src.pr_review_crew.security.path_validator import validate_and_sanitize_repo_path
+    safe_path = validate_and_sanitize_repo_path(file_path)
+    if not safe_path:
+        logger.error(f"Rejected invalid or traversing file_path '{file_path}' in commit_file_to_branch_async.")
+        return {"success": False, "error": f"Invalid or disallowed file path: '{file_path}'"}
 
     # Safety check: prevent direct commits to default protected branches
     if branch.strip().lower() in {"main", "master", "develop", "production"}:
@@ -685,18 +702,18 @@ async def commit_file_to_branch_async(
 
     try:
         async with httpx.AsyncClient(transport=SSRFBlockingTransport(), timeout=15.0, follow_redirects=False) as client:
-            url = f"https://api.github.com/repos/{repo_name}/contents/{file_path}"
+            url = f"https://api.github.com/repos/{repo_name}/contents/{safe_path}"
             resp = await client.put(url, headers=_get_github_headers(github_token), json=payload)
             if resp.status_code in (200, 201):
                 data = resp.json()
                 commit_sha = data.get("commit", {}).get("sha", "")
-                logger.info(f"Successfully committed {file_path} to {branch} in {repo_name} (Commit: {commit_sha[:7]})")
+                logger.info(f"Successfully committed {safe_path} to {branch} in {repo_name} (Commit: {commit_sha[:7]})")
                 return {"success": True, "commit_sha": commit_sha, "commit_url": data.get("commit", {}).get("html_url")}
             else:
-                logger.error(f"Failed to commit {file_path} to {branch}: HTTP {resp.status_code} - {resp.text}")
+                logger.error(f"Failed to commit {safe_path} to {branch}: HTTP {resp.status_code} - {resp.text}")
                 return {"success": False, "error": f"HTTP {resp.status_code} - {resp.text}"}
     except Exception as exc:
-        logger.error(f"Exception committing {file_path} to {branch}: {exc}")
+        logger.error(f"Exception committing {safe_path} to {branch}: {exc}")
         return {"success": False, "error": str(exc)}
 
 
@@ -1233,7 +1250,11 @@ def build_inline_comments(
         if not file_path or not line_number or not isinstance(line_number, int) or line_number <= 0:
             continue
 
-        clean_path = file_path.lstrip("./")
+        from src.pr_review_crew.security.path_validator import validate_and_sanitize_repo_path
+        clean_path = validate_and_sanitize_repo_path(file_path)
+        if not clean_path:
+            logger.debug(f"Skipping inline comment for invalid/traversing file_path: '{file_path}'")
+            continue
         valid_set = None
         if valid_diff_lines is not None:
             valid_set = valid_diff_lines.get(file_path) or valid_diff_lines.get(clean_path)
