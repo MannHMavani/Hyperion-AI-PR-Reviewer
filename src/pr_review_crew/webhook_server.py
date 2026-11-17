@@ -1207,18 +1207,18 @@ def process_explain_job(repo_name: str, pr_number: int, query: str, requester: s
 
     logger.info(f"💡 Processing @hyperion-code-review explain for {repo_name} PR #{pr_number} by @{requester}: '{sanitized_query}'")
     comment_tool = PostGitHubCommentTool(auth_token=auth_token)
-    diff_tool = GitHubPRDiffTool(auth_token=auth_token)
-    diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
-
-    prompt = (
-        f"You are Hyperion, an expert Principal Security & Architecture Reviewer.\n"
-        f"A developer (@{requester}) asked on PR #{pr_number}: '{sanitized_query}'\n\n"
-        f"Here is the pull request diff for context:\n{diff_content[:10000]}\n\n"
-        f"Provide a helpful, concise, constructive response answering their question. "
-        f"Explain the technical reasoning clearly and provide actionable recommendations. "
-        f"Keep the response under 3-4 paragraphs. Use markdown formatting with code examples if helpful."
-    )
     try:
+        diff_tool = GitHubPRDiffTool(auth_token=auth_token)
+        diff_content = diff_tool._run(repo_name=repo_name, pr_number=pr_number)
+
+        prompt = (
+            f"You are Hyperion, an expert Principal Security & Architecture Reviewer.\n"
+            f"A developer (@{requester}) asked on PR #{pr_number}: '{sanitized_query}'\n\n"
+            f"Here is the pull request diff for context:\n{diff_content[:10000]}\n\n"
+            f"Provide a helpful, concise, constructive response answering their question. "
+            f"Explain the technical reasoning clearly and provide actionable recommendations. "
+            f"Keep the response under 3-4 paragraphs. Use markdown formatting with code examples if helpful."
+        )
         from crewai import LLM
         model_name = os.getenv("SYNTH_AGENT_MODEL", "gemini/gemini-2.5-flash")
         llm = LLM(model=model_name)
