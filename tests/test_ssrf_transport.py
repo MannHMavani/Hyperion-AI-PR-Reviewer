@@ -113,3 +113,45 @@ def test_sync_pinning_transport_blocks_private_destinations():
 def test_ssrf_blocking_transport_alias_compatibility():
     # Verify SSRFBlockingTransport is an alias of AsyncPinningTransport
     assert SSRFBlockingTransport is AsyncPinningTransport
+
+
+@pytest.mark.anyio
+async def test_async_pinning_backend_connect_tcp_signature_compatibility():
+    """Verify AsyncPinningBackend.connect_tcp accepts local_address and delegates to super()."""
+    from src.pr_review_crew.security.ssrf_transport import AsyncPinningBackend
+    from httpcore._backends.anyio import AnyIOBackend
+    from unittest.mock import patch, AsyncMock
+
+    backend = AsyncPinningBackend()
+    with patch("src.pr_review_crew.security.ssrf_transport.resolve_and_validate_host", return_value="93.184.216.34"):
+        with patch.object(AnyIOBackend, "connect_tcp", new_callable=AsyncMock) as mock_super_connect:
+            mock_super_connect.return_value = "mock_stream"
+            result = await backend.connect_tcp("example.com", 443, timeout=5.0, local_address="127.0.0.1")
+            assert result == "mock_stream"
+            mock_super_connect.assert_awaited_once_with(
+                host="93.184.216.34",
+                port=443,
+                timeout=5.0,
+                local_address="127.0.0.1",
+                socket_options=None,
+            )
+
+
+def test_sync_pinning_backend_connect_tcp_signature_compatibility():
+    """Verify PinningSyncBackend.connect_tcp accepts local_address and delegates to super()."""
+    from src.pr_review_crew.security.ssrf_transport import PinningSyncBackend
+    from httpcore._backends.sync import SyncBackend
+    from unittest.mock import patch
+
+    backend = PinningSyncBackend()
+    with patch("src.pr_review_crew.security.ssrf_transport.resolve_and_validate_host", return_value="93.184.216.34"):
+        with patch.object(SyncBackend, "connect_tcp", return_value="mock_stream") as mock_super_connect:
+            result = backend.connect_tcp("example.com", 443, timeout=5.0, local_address="127.0.0.1")
+            assert result == "mock_stream"
+            mock_super_connect.assert_called_once_with(
+                host="93.184.216.34",
+                port=443,
+                timeout=5.0,
+                local_address="127.0.0.1",
+                socket_options=None,
+            )
