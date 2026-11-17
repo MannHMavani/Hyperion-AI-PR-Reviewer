@@ -86,14 +86,13 @@ class PinningSyncBackend(SyncBackend):
         socket_options: typing.Iterable = None,
     ) -> httpcore.NetworkStream:
         pinned_ip = resolve_and_validate_host(host, port)
-        address = (pinned_ip, port)
-        source_address = None if local_address is None else (local_address, 0)
-        sock = socket.create_connection(address, timeout, source_address=source_address)
-        if socket_options:
-            for option in socket_options:
-                sock.setsockopt(*option)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return SyncStream(sock)
+        return super().connect_tcp(
+            host=pinned_ip,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
 
 
 class AsyncPinningBackend(AnyIOBackend):
@@ -108,8 +107,13 @@ class AsyncPinningBackend(AnyIOBackend):
         socket_options: typing.Iterable = None,
     ) -> httpcore.AsyncNetworkStream:
         pinned_ip = resolve_and_validate_host(host, port)
-        stream = await anyio.connect_tcp(pinned_ip, port, local_address=local_address)
-        return AnyIOStream(stream)
+        return await super().connect_tcp(
+            host=pinned_ip,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
 
 
 class PinningTransport(httpx.HTTPTransport):
