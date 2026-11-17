@@ -527,6 +527,49 @@ def is_pr_description_empty(body: Optional[str]) -> bool:
     return clean == ""
 
 
+def has_breaking_changes(value: Optional[str]) -> bool:
+    """
+    Returns True if value contains an actual breaking change description,
+    and False if it is None, empty, or an LLM negative response (e.g. 'None', 'N/A', 'No breaking changes').
+    """
+    if not value or not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    lower_text = text.lower().rstrip(".").strip()
+    negative_literals = {
+        "none",
+        "null",
+        "nil",
+        "n/a",
+        "na",
+        "no",
+        "false",
+        "[]",
+        "not applicable",
+    }
+    if lower_text in negative_literals:
+        return False
+    negative_prefixes = (
+        "no breaking",
+        "none detected",
+        "none observed",
+        "none identified",
+        "there are no breaking",
+        "no backward",
+        "no backwards",
+    )
+    if lower_text.startswith(negative_prefixes):
+        return False
+    # Check backward-compatible statements that lack incompatibility indicators
+    has_compat_term = any(term in lower_text for term in ("backward-compatible", "backwards-compatible", "backward compatible", "backwards compatible"))
+    has_incompat_term = any(term in lower_text for term in ("not backward", "not backwards", "incompatible", "non-backward", "non-backwards"))
+    if has_compat_term and not has_incompat_term:
+        return False
+    return True
+
+
 def _build_pr_description_body(
     pr_title: str,
     pydantic_output: PullRequestReviewOutput,
@@ -556,15 +599,15 @@ def _build_pr_description_body(
         "",
     ])
 
-    # Inject breaking change alert if detected
-    if getattr(pydantic_output, "breaking_changes", None):
-        clean_break = pydantic_output.breaking_changes.strip()
-        if clean_break:
-            lines.extend([
-                "> [!WARNING]",
-                f"> **Breaking Change:** {clean_break}",
-                "",
-            ])
+    # Inject breaking change alert only if genuine breaking changes are detected
+    breaking_text = getattr(pydantic_output, "breaking_changes", None)
+    if has_breaking_changes(breaking_text):
+        clean_break = breaking_text.strip()
+        lines.extend([
+            "> [!WARNING]",
+            f"> **Breaking Change:** {clean_break}",
+            "",
+        ])
 
     lines.append(summary_text)
 
@@ -631,9 +674,14 @@ def _maybe_update_pr_title_and_labels(
     # 2. Add Labels
     if os.getenv("AUTO_APPLY_PR_LABELS", "true").lower() in ("true", "1", "yes"):
         labels = list(getattr(pydantic_output, "suggested_labels", []) or [])
-        # If breaking changes detected, enforce breaking-change label
-        if getattr(pydantic_output, "breaking_changes", None) and "breaking-change" not in labels:
-            labels.append("breaking-change")
+        # If genuine breaking changes detected, enforce breaking-change label
+        breaking_val = getattr(pydantic_output, "breaking_changes", None)
+        if has_breaking_changes(breaking_val):
+            if "breaking-change" not in labels:
+                labels.append("breaking-change")
+        else:
+            # Strip breaking-change label if no breaking changes exist
+            labels = [lbl for lbl in labels if lbl != "breaking-change"]
         if labels:
             logger.info(f"Applying semantic labels {labels} to PR #{pr_number} on {repo_name}")
             from src.pr_review_crew.tools.github_diff_tool import _run_async_safely

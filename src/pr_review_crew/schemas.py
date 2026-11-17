@@ -3,8 +3,8 @@ Pydantic v2 Schemas for PR Review Crew
 Defines structured data contracts between agents, tools, and the final output payload.
 """
 
-from typing import List, Optional, Literal
-from pydantic import BaseModel, Field
+from typing import List, Optional, Literal, Any
+from pydantic import BaseModel, Field, field_validator
 
 
 class CodeIssue(BaseModel):
@@ -80,6 +80,48 @@ class PullRequestReviewOutput(BaseModel):
         None,
         description="Details of any backward-incompatible breaking changes (e.g. modified API contracts, newly required fields, removed or altered DB columns), or None if backward-compatible"
     )
+
+    @field_validator("breaking_changes", mode="before")
+    @classmethod
+    def normalize_breaking_changes(cls, v: Any) -> Optional[str]:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            return None
+        text = v.strip()
+        if not text:
+            return None
+        lower_text = text.lower().rstrip(".").strip()
+        negative_literals = {
+            "none",
+            "null",
+            "nil",
+            "n/a",
+            "na",
+            "no",
+            "false",
+            "[]",
+            "not applicable",
+        }
+        if lower_text in negative_literals:
+            return None
+        negative_prefixes = (
+            "no breaking",
+            "none detected",
+            "none observed",
+            "none identified",
+            "there are no breaking",
+            "no backward",
+            "no backwards",
+        )
+        if lower_text.startswith(negative_prefixes):
+            return None
+        # Check backward-compatible statements that lack incompatibility indicators
+        has_compat_term = any(term in lower_text for term in ("backward-compatible", "backwards-compatible", "backward compatible", "backwards compatible"))
+        has_incompat_term = any(term in lower_text for term in ("not backward", "not backwards", "incompatible", "non-backward", "non-backwards"))
+        if has_compat_term and not has_incompat_term:
+            return None
+        return text
     suggested_pr_title: Optional[str] = Field(
         None,
         description="Standardized Conventional Commit title for the PR, e.g. 'feat(api): require translations in ContentAddPayloadModel'"

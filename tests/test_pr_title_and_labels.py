@@ -91,6 +91,39 @@ def test_breaking_changes_alert_omitted_when_none(base_pydantic_output, base_dif
     assert "**Breaking Change:**" not in body
 
 
+@pytest.mark.parametrize(
+    "negative_val",
+    [
+        "None",
+        "none",
+        "null",
+        "N/A",
+        "n/a",
+        "NA",
+        "nil",
+        "No breaking changes.",
+        "no breaking change",
+        "There are no breaking changes in this PR.",
+        "None detected.",
+        "The changes are fully backward-compatible.",
+        "   ",
+    ],
+)
+def test_breaking_changes_alert_omitted_for_negative_string_values(
+    base_pydantic_output, base_diff_meta, negative_val
+):
+    """Verify that string representations of None / N/A / No breaking changes do NOT render a warning box."""
+    base_pydantic_output.breaking_changes = negative_val
+    body = _build_pr_description_body(
+        pr_title="feat: translations update",
+        pydantic_output=base_pydantic_output,
+        diff_meta=base_diff_meta,
+        original_body="",
+    )
+    assert "> [!WARNING]" not in body
+    assert "**Breaking Change:**" not in body
+
+
 # -----------------------------------------------------------------------------
 # 2. Tests for is_generic_pr_title
 # -----------------------------------------------------------------------------
@@ -251,6 +284,31 @@ def test_maybe_update_pr_labels_enforces_breaking_change(monkeypatch, base_pydan
         mock_labels.assert_called_once()
         applied_labels = mock_labels.call_args[1]["labels"]
         assert "breaking-change" in applied_labels
+        assert "feature" in applied_labels
+
+
+def test_maybe_update_pr_labels_strips_breaking_change_when_negative(monkeypatch, base_pydantic_output):
+    monkeypatch.setenv("AUTO_UPDATE_PR_TITLE", "false")
+    monkeypatch.setenv("AUTO_APPLY_PR_LABELS", "true")
+
+    # LLM hallucinated breaking-change label but breaking_changes is "None"
+    base_pydantic_output.suggested_labels = ["feature", "breaking-change"]
+    base_pydantic_output.breaking_changes = "None"
+
+    with patch("src.pr_review_crew.webhook_server.add_pr_labels_async", new_callable=AsyncMock) as mock_labels:
+        mock_labels.return_value = {"success": True, "labels": ["feature"]}
+        res = _maybe_update_pr_title_and_labels(
+            repo_name="octocat/Hello-World",
+            pr_number=42,
+            current_title="test",
+            pydantic_output=base_pydantic_output,
+            auth_token="token",
+        )
+        assert res["labels_applied"] is True
+        assert "breaking-change" not in res["labels"]
+        mock_labels.assert_called_once()
+        applied_labels = mock_labels.call_args[1]["labels"]
+        assert "breaking-change" not in applied_labels
         assert "feature" in applied_labels
 
 
