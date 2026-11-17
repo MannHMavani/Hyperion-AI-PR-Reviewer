@@ -11,7 +11,7 @@ import json
 import hmac
 import hashlib
 import pytest
-from unittest.mock import patch, AsyncMock
+from unittest.mock import patch, AsyncMock, MagicMock
 from httpx import AsyncClient, ASGITransport
 
 # Add project root to sys.path
@@ -322,6 +322,8 @@ async def test_issue_comment_unauthorized_user_rejected(monkeypatch):
 async def test_issue_comment_apply_fixes_command(monkeypatch):
     """Verify '@hyperion-code-review apply-fixes' triggers the auto-fix task."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
+    mock_autofix = MagicMock()
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_autofix_job", mock_autofix)
 
     payload = {
         "action": "created",
@@ -355,6 +357,8 @@ async def test_issue_comment_apply_fixes_command(monkeypatch):
 async def test_issue_comment_review_command(monkeypatch):
     """Verify '@hyperion-code-review review' clears cooldown and queues review."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
+    mock_review = MagicMock()
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_pr_review_job", mock_review)
 
     # Set active cooldown
     cache_key = "octocat/Hello-World#42"
@@ -393,6 +397,8 @@ async def test_issue_comment_review_command(monkeypatch):
 async def test_issue_comment_explain_command(monkeypatch):
     """Verify '@hyperion-code-review explain <query>' parses query and queues explanation job."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
+    mock_explain = MagicMock()
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_explain_job", mock_explain)
 
     payload = {
         "action": "created",
@@ -425,6 +431,8 @@ async def test_issue_comment_explain_command(monkeypatch):
 async def test_issue_comment_legacy_and_unrecognized_command(monkeypatch):
     """Verify legacy @hyperion syntax still works, and invalid command returns helpful guide."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
+    mock_autofix = MagicMock()
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_autofix_job", mock_autofix)
 
     # Legacy syntax
     legacy_payload = {
@@ -542,6 +550,8 @@ async def test_issue_comment_custom_allowed_roles_via_env(monkeypatch):
     """SEC-04: Verify ALLOWED_COMMENT_ROLES env var allows admin configuration."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
     monkeypatch.setenv("ALLOWED_COMMENT_ROLES", "CONTRIBUTOR,COLLABORATOR")
+    mock_autofix = MagicMock()
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_autofix_job", mock_autofix)
 
     payload = {
         "action": "created",
@@ -572,6 +582,8 @@ async def test_issue_comment_custom_allowed_roles_via_env(monkeypatch):
 async def test_issue_comment_rate_limiting_cooldown(monkeypatch):
     """SEC-04: Rapid duplicate comment commands are throttled by _comment_cooldown_cache."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
+    mock_autofix = MagicMock()
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_autofix_job", mock_autofix)
 
     payload = {
         "action": "created",
@@ -618,6 +630,8 @@ async def test_issue_comment_rate_limiting_cooldown(monkeypatch):
 async def test_issue_comment_explain_query_sanitization(monkeypatch):
     """SEC-04: Verify @hyperion explain queries are sanitized and truncated to 500 chars."""
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", TEST_SECRET)
+    mock_explain = MagicMock()
+    monkeypatch.setattr("src.pr_review_crew.webhook_server.process_explain_job", mock_explain)
 
     # Giant query with dangerous newlines and control chars
     giant_query = "What about this security vulnerability?\n\n" + ("A" * 1000)
@@ -645,6 +659,17 @@ async def test_issue_comment_explain_query_sanitization(monkeypatch):
         assert resp.status_code == 202
         assert resp.json()["status"] == "accepted"
         assert resp.json()["command"] == "explain"
+
+    # Verify query was sanitized and truncated before dispatch
+    mock_explain.assert_called_once()
+    called_repo, called_pr, called_query, called_requester = mock_explain.call_args[0]
+    assert called_repo == "octocat/Hello-World"
+    assert called_pr == 42
+    assert called_requester == "octocat"
+    assert len(called_query) <= 500
+    assert "\n" not in called_query
+    assert "\r" not in called_query
+    assert called_query.startswith("What about this security vulnerability? AAAAA")
 
 
 def test_determine_companion_test_path():
@@ -1367,6 +1392,65 @@ def test_process_autofix_job_handles_empty_suggested_fix_and_reuses_cache(monkey
     assert "backend/config/settings.py" in committed_files
     assert len(prs_created) == 1
     assert prs_created[0]["base"] == "test/ai-pr-reviewer-unsafe-changes"
+
+
+def test_process_explain_job_success(monkeypatch):
+    """Verify process_explain_job queries LLM with diff and posts explanation comment."""
+    from src.pr_review_crew.webhook_server import process_explain_job
+
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.GitHubPRDiffTool._run",
+        lambda self, repo_name, pr_number: "diff --git a/test.py b/test.py\n+import os",
+    )
+    posted_comments = []
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.PostGitHubCommentTool._run",
+        lambda self, repo_name, pr_number, comment_body: posted_comments.append(comment_body),
+    )
+
+    class MockLLM:
+        def __init__(self, *args, **kwargs):
+            pass
+        def call(self, prompt):
+            assert "octocat" in prompt
+            assert "SSRF" in prompt
+            return "This SSRF risk occurs because user input is passed directly to the fetch URL."
+
+    monkeypatch.setattr("crewai.LLM", MockLLM)
+
+    process_explain_job(
+        repo_name="octocat/Hello-World",
+        pr_number=42,
+        query="Why is this an SSRF risk?",
+        requester="octocat",
+    )
+
+    assert len(posted_comments) == 1
+    assert "## ⚡ Hyperion Code Review · Q&A" in posted_comments[0]
+    assert "@octocat asked" in posted_comments[0]
+    assert "This SSRF risk occurs" in posted_comments[0]
+
+
+def test_process_explain_job_handles_errors_gracefully(monkeypatch):
+    """Verify process_explain_job catches LLM or diff retrieval failures without crashing."""
+    from src.pr_review_crew.webhook_server import process_explain_job
+
+    def failing_run(*args, **kwargs):
+        raise RuntimeError("GitHub API timeout")
+
+    monkeypatch.setattr(
+        "src.pr_review_crew.tools.github_diff_tool.GitHubPRDiffTool._run",
+        failing_run,
+    )
+
+    # Should not raise exception
+    process_explain_job(
+        repo_name="octocat/Hello-World",
+        pr_number=42,
+        query="Explain something",
+        requester="octocat",
+    )
+
 
 
 
