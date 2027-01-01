@@ -197,8 +197,8 @@ Expected response:
 
 ### 1. Clone & Setup Virtual Environment
 ```bash
-git clone https://github.com/mannmavani1/ai-pr-reviewer.git
-cd ai-pr-reviewer
+git clone https://github.com/MannHMavani/Hyperion-AI-PR-Reviewer.git
+cd Hyperion-AI-PR-Reviewer
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
