@@ -24,7 +24,7 @@ graph LR
 ### Step 1: Connect Your GitHub Repository
 1. Log in to **[dashboard.render.com](https://dashboard.render.com)**.
 2. Click **New +** ➔ **Blueprint**.
-3. Select your repository: `mannmavani1/ai-pr-reviewer`.
+3. Select your repository: `MannHMavani/Hyperion-AI-PR-Reviewer`.
 4. Render will automatically read [`render.yaml`](../render.yaml).
 
 ### Step 2: Configure Environment Variables
@@ -58,8 +58,8 @@ If running on your own VPS (DigitalOcean, AWS EC2, Hetzner, etc.):
 
 ### Step 1: Clone and Configure
 ```bash
-git clone https://github.com/mannmavani1/ai-pr-reviewer.git
-cd ai-pr-reviewer
+git clone https://github.com/MannHMavani/Hyperion-AI-PR-Reviewer.git
+cd Hyperion-AI-PR-Reviewer
 cp .env.example .env
 # Edit .env with your actual tokens and secrets
 nano .env
